@@ -1,0 +1,20 @@
+{
+  "realm": "cyb-poc",
+  "enabled": true,
+  "roles": {
+    "SUPER_ADMIN": { "name": "SUPER_ADMIN" },
+    "POLICE_ADMIN": { "name": "POLICE_ADMIN" },
+    "SUPERVISOR": { "name": "SUPERVISOR" },
+    "INVESTIGATING_OFFICER": { "name": "INVESTIGATING_OFFICER" },
+    "CALL_CENTER_OPERATOR": { "name": "CALL_CENTER_OPERATOR" },
+    "AUDITOR": { "name": "AUDITOR" }
+  },
+  "clients": [
+    {
+      "clientId": "cyb-poc-api",
+      "publicClient": false,
+      "secret": "change-me",
+      "directAccessGrantsEnabled": true
+    }
+  ]
+}

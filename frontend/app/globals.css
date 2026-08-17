@@ -1,0 +1,33 @@
+:root {
+  --bg: #0f1419;
+  --card: #1a2330;
+  --text: #e8eef6;
+  --muted: #9aa8b8;
+  --accent: #3d9cf0;
+  --danger: #e05d5d;
+  --ok: #3cb371;
+  --line: #2a3646;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font-family: "Segoe UI", system-ui, sans-serif; }
+.banner { background: #5a3a12; color: #ffe8c6; padding: 8px 16px; font-size: 13px; }
+.wrap { max-width: 1100px; margin: 24px auto; padding: 0 16px; }
+.muted { color: var(--muted); }
+.row { display: flex; gap: 12px; flex-wrap: wrap; }
+.btn { display: inline-block; background: var(--accent); color: #041018; padding: 10px 16px; border-radius: 8px; text-decoration: none; border: 0; font-weight: 600; cursor: pointer; }
+.btn.secondary { background: #2c3b4d; color: var(--text); }
+.card { background: var(--card); padding: 20px; border-radius: 12px; border: 1px solid var(--line); display: grid; gap: 10px; }
+label { display: grid; gap: 6px; font-size: 14px; }
+input, select, textarea { background: #0f1822; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+.error { color: var(--danger); }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+.stat { background: var(--card); padding: 16px; border-radius: 10px; border: 1px solid var(--line); }
+.stat b { display: block; font-size: 24px; }
+.prio-CRITICAL { color: #ff6b6b; font-weight: 700; }
+.prio-HIGH { color: #ffb020; font-weight: 700; }
+.prio-MEDIUM { color: #8ec8ff; }
+.prio-LOW { color: #9aa8b8; }
+.nav { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+.log { background: #0b1016; border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-height: 220px; white-space: pre-wrap; font-size: 14px; }
