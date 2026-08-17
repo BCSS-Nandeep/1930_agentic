@@ -29,10 +29,13 @@ class Settings(BaseSettings):
     keycloak_client_id: str = "cyb-poc-api"
     keycloak_client_secret: str = ""
 
-    llm_provider: str = "qwen"
+    llm_provider: str = "ollama"
     llm_base_url: str = ""
-    llm_model: str = "Qwen2.5-7B-Instruct"
-    llm_api_key: str = ""
+    llm_model: str = "qwen2.5vl:7b"
+    llm_api_key: str = "ollama"
+    ollama_host: str = ""
+    ollama_model: str = ""
+    llm_timeout_seconds: float = 90.0
 
     asr_provider: str = "faster_whisper"
     tts_provider: str = "sapi"
@@ -50,9 +53,11 @@ class Settings(BaseSettings):
     login_rate_limit: int = 20
     api_rate_limit: int = 180
 
-    livekit_url: str = ""
-    livekit_api_key: str = ""
-    livekit_api_secret: str = ""
+    livekit_url: str = "ws://127.0.0.1:7880"
+    livekit_api_key: str = "devkey"
+    livekit_api_secret: str = "secret"
+    livekit_sip_trunk_id: str = ""
+    poc_test_sip_number: str = ""
 
     seed_admin_username: str = "admin"
     seed_admin_password: str = "ChangeMe!Admin123"
@@ -64,6 +69,23 @@ class Settings(BaseSettings):
     @property
     def cors_origins(self) -> list[str]:
         return [o.strip() for o in self.app_cors_origins.split(",") if o.strip()]
+
+    @property
+    def openai_compat_base_url(self) -> str:
+        raw = (self.llm_base_url or self.ollama_host or "").rstrip("/")
+        if not raw:
+            return ""
+        if raw.endswith("/v1"):
+            return raw
+        return raw + "/v1"
+
+    @property
+    def resolved_llm_model(self) -> str:
+        return self.ollama_model or self.llm_model
+
+    @property
+    def llm_configured(self) -> bool:
+        return bool(self.openai_compat_base_url)
 
     @property
     def resolved_database_url(self) -> str:

@@ -11,6 +11,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.api.agent import router as agent_router
 from app.api.auth import router as auth_router
 from app.api.cases import router as cases_router
+from app.api.integrations import router as integrations_router
 from app.auth.seed import seed_users
 from app.config import get_settings
 from app.database.session import SessionLocal, engine
@@ -50,6 +51,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(cases_router)
 app.include_router(agent_router)
+app.include_router(integrations_router)
 
 
 @app.exception_handler(Exception)
@@ -67,9 +69,12 @@ async def health():
         "status": "ok",
         "env": settings.app_env,
         "auth_mode": settings.auth_mode,
-        "llm_configured": bool(settings.llm_base_url),
+        "llm_configured": settings.llm_configured,
+        "llm_model": settings.resolved_llm_model,
+        "database": "sqlite" if settings.resolved_database_url.startswith("sqlite") else "postgres",
         "s3_configured": bool(settings.s3_endpoint),
         "keycloak_configured": bool(settings.keycloak_url),
+        "livekit_url": settings.livekit_url,
         "livekit_configured": bool(settings.livekit_url),
         "notice": "This POC is not the official 1930 service.",
     }
@@ -83,17 +88,19 @@ async def meta():
         "not_official_1930": True,
         "auth_mode": s.auth_mode,
         "llm_provider": s.llm_provider,
-        "llm_configured": bool(s.llm_base_url),
+        "llm_configured": s.llm_configured,
+        "llm_model": s.resolved_llm_model,
         "asr_provider": s.asr_provider,
         "tts_provider": s.tts_provider,
+        "database": "sqlite" if s.resolved_database_url.startswith("sqlite") else "postgres",
+        "livekit_url": s.livekit_url,
         "missing_external": [
             name
             for name, ok in {
-                "LLM_BASE_URL": bool(s.llm_base_url),
-                "LIVEKIT_URL": bool(s.livekit_url),
+                "OLLAMA_HOST": s.llm_configured,
+                "LIVEKIT_RUNNING": bool(s.livekit_url),
                 "KEYCLOAK_URL": bool(s.keycloak_url),
                 "S3_ENDPOINT": bool(s.s3_endpoint),
-                "DATABASE_POSTGRES": s.database_url.startswith("postgresql"),
             }.items()
             if not ok
         ],

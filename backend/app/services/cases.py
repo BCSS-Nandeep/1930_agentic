@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -22,6 +23,7 @@ from app.models.orm import (
     Transaction,
     Victim,
 )
+from app.services.llm import generate_case_summary
 from app.services.priority import calculate_priority
 
 
@@ -69,7 +71,7 @@ async def create_case_from_call(db: AsyncSession, payload: dict) -> Case:
         priority=prio,
         priority_reason=reason + " AI priority is a recommendation only.",
         priority_confidence=conf,
-        ai_summary=_summary(payload, case_number),
+        ai_summary=await asyncio.to_thread(generate_case_summary, payload, case_number),
     )
     db.add(case)
     await db.flush()
