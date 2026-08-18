@@ -73,7 +73,7 @@ def compose_response(decision: ConversationDecision, state: ConversationState, p
 
 async def maybe_rephrase(spoken: str, decision: ConversationDecision, state: ConversationState, user_text: str) -> str:
     settings = get_settings()
-    if not settings.llm_configured:
+    if not settings.llm_configured or not settings.nlg_use_llm:
         return spoken
     payload = {
         "language": state.language,

@@ -6,7 +6,14 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from app.agent.confirmation import can_finalize, is_affirmative, is_denial, officer_summary, spoken_summary
+from app.agent.confirmation import (
+    can_finalize,
+    is_affirmative,
+    is_correction_request,
+    is_denial,
+    officer_summary,
+    spoken_summary,
+)
 from app.agent.dialogue_policy import ConversationAction
 from app.agent.extraction import extract_grievance_information, extract_narrative
 from app.agent.facts import FactStatus
@@ -162,17 +169,34 @@ class GrievanceAgent:
         state.messages.append({"role": "user", "content": text})
 
         if state.awaiting_confirmation and not state.awaiting_correction:
+            extra = await extract_grievance_information(
+                text, state.grievance.dump_public(), state.grievance.call_started_at, last_field=None
+            )
+            useful = {
+                k: v
+                for k, v in extra.items()
+                if k != "incident.description" and v not in (None, "", [], False)
+            }
+            if useful and not (is_affirmative(text) and len(text) < 24):
+                apply_patch(state.grievance, extra, reason="confirmation_update")
+                _commit_facts(state, extra)
+                reply = spoken_summary(state.grievance)
+                state.messages.append({"role": "assistant", "content": reply})
+                return TurnResult(reply=reply, next_field="confirm", debug={"node": "confirm_updated", "patch": extra})
             if is_affirmative(text):
                 state.grievance.confirmed = True
                 state.phase = ConversationPhase.COMPLETION
                 return self._finalize(state, debug)
-            if is_denial(text):
+            if is_correction_request(text) and len(text) < 48:
                 state.awaiting_correction = True
                 state.grievance.confirmed = False
                 state.awaiting_confirmation = False
                 reply = CORRECTION_PROMPT_HI
                 state.messages.append({"role": "assistant", "content": reply})
                 return TurnResult(reply=reply, next_field="correction", debug={"node": "correction"})
+            reply = "Kya ye sahi hai? Haan ya nahi mein bataiye."
+            state.messages.append({"role": "assistant", "content": reply})
+            return TurnResult(reply=reply, next_field="confirm", debug={"node": "confirm_repeat"})
 
         last_field = state.last_question_field
         cues = extract_narrative(text)

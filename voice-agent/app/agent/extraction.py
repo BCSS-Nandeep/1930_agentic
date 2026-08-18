@@ -25,8 +25,11 @@ DEV_ONES = {
     "पचास": 50, "चालीस": 40, "पच्चीस": 25, "दस": 10, "बीस": 20,
 }
 
-UPI_HINTS = ("upi", "gpay", "google pay", "phonepe", "phone pe", "paytm", "bhim", "ybl", "@oksbi", "@apl")
-CARD_HINTS = ("debit card", "credit card", "atm card", "card", "debit", "credit", "cvv", "swipe")
+UPI_HINTS = (
+    "upi", "gpay", "google pay", "phonepe", "phone pe", "paytm", "bhim", "ybl", "@oksbi", "@apl",
+    "यूपीआई", "यूपी आई", "यू पी आई", "फोनपे", "फोन पे", "गूगल पे", "पेटीएम",
+)
+CARD_HINTS = ("debit card", "credit card", "atm card", "card", "debit", "credit", "cvv", "swipe", "कार्ड", "डेबिट")
 PHISH_HINTS = ("phishing", "otp link", "kyc link", "fake website", "phishing link")
 KYC_HINTS = ("kyc", "केवाईसी", "kyc update", "account freeze kyc")
 INVEST_HINTS = ("investment", "trading", "crypto", "forex", "profit", "telegram", "tips")
@@ -39,21 +42,41 @@ LOAN_HINTS = ("loan app", "loan", "udhaar")
 IMPERSON_HINTS = ("bank ke naam", "rbi", "officer banke", "impersonat")
 WALLET_HINTS = ("wallet", "paytm wallet", "amazon pay")
 IBANK_HINTS = ("net banking", "internet banking", "netbanking")
-BANK_XFER = ("neft", "imps", "rtgs", "bank transfer", "account transfer")
+BANK_XFER = (
+    "neft", "imps", "rtgs", "bank transfer", "account transfer",
+    "बैंक ट्रांसफर", "बैंक ट्रान्सफर",
+)
 
 BANKS = (
     "sbi", "hdfc", "icici", "axis", "kotak", "pnb", "canara", "union bank",
     "bob", "bank of baroda", "yes bank", "idbi", "indian bank", "boi",
 )
+HINDI_BANKS = {
+    "एसबीआई": "SBI",
+    "एस बी आई": "SBI",
+    "स्टेट बैंक": "SBI",
+    "एचडीएफसी": "HDFC",
+    "आईसीआईसीआई": "ICICI",
+}
 
 PLATFORMS = {
     "google pay": "Google Pay",
     "gpay": "Google Pay",
+    "गूगल पे": "Google Pay",
     "phonepe": "PhonePe",
     "phone pe": "PhonePe",
+    "फोनपे": "PhonePe",
+    "फोन पे": "PhonePe",
     "paytm": "Paytm",
+    "पेटीएम": "Paytm",
     "bhim": "BHIM",
 }
+
+GREETING_RE = re.compile(
+    r"^(good\s*(morning|evening|afternoon|night)|गुड\s*मॉर्निंग|गुड\s*इवनिंग|"
+    r"hello|hi+|hey+|namaste|namaskar|नमस्ते|नमस्कार|ok+|okay|जी+|हां|हाँ)\s*[.!?।]*$",
+    re.I,
+)
 
 AMOUNT_RE = re.compile(
     r"(?:rs\.?|inr|₹|rupees?|rupaye|रुपये)\s*([0-9]{1,3}(?:,[0-9]{2,3})+|[0-9]{3,})|"
@@ -86,7 +109,7 @@ NO_LOSS_RE = re.compile(
 LOSS_RE = re.compile(
     r"(chale gaye|chal gaye|paise gaye|paisa gaya|nikal gaye|debit ho|unauthorized|"
     r"cut ho gaye|transfer ho gaye|loss hua|fraud ho gaya|पैसे चले|पैसे गए|पैसे निकल|"
-    r"रकम गई|रकम गयी|पैसा गया|कट गए|कट गया)",
+    r"रकम गई|रकम गयी|पैसा गया|पैसा गया|गायब हुआ|गायब हो|कट गए|कट गया)",
     re.I,
 )
 
@@ -105,6 +128,40 @@ WORD_AMOUNT = {
 
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip())
+
+
+def is_greeting(text: str) -> bool:
+    return bool(GREETING_RE.match(_norm(text)))
+
+
+def parse_method(text: str) -> str | None:
+    t = text.lower()
+    if any(h in t or h in text for h in UPI_HINTS) or "upi" in t:
+        return "UPI"
+    if any(h in t or h in text for h in BANK_XFER):
+        return "bank transfer"
+    if any(h in t or h in text for h in CARD_HINTS):
+        return "card"
+    if any(h in t for h in IBANK_HINTS):
+        return "net banking"
+    return None
+
+
+def parse_name(text: str) -> str | None:
+    m = re.search(
+        r"(?:mera|mere|मेरा|मेरे)\s+नाम\s+(.+?)(?:\s+है|\s+hai)?\s*$",
+        text.strip(),
+        re.I,
+    )
+    if not m:
+        m = re.search(r"(?:mera|mere)\s+naam\s+(.+?)(?:\s+hai)?\s*$", text.strip(), re.I)
+    if not m:
+        return None
+    name = re.sub(r"\s*(hai|है)\s*$", "", m.group(1).strip(), flags=re.I)
+    name = name.strip(" .।")
+    if 1 < len(name) < 40 and not re.search(r"\d{4,}", name):
+        return name.title() if name.isascii() else name
+    return None
 
 
 def classify_fraud(text: str) -> FraudType:
@@ -211,9 +268,9 @@ def _parse_when(text: str, call_started_at: str) -> dict[str, Any]:
         out["date_approximate"] = False
     elif any(w in lowered for w in ("yesterday", "kal ", "kal,", " kal")) or lowered.strip() in {"kal", "yesterday"}:
         out["date"] = (today - timedelta(days=1)).isoformat()
-    elif any(w in lowered for w in ("aaj", "today", "just now", "abhi", "aaj hi")):
+    elif any(w in lowered or w in text for w in ("aaj", "today", "just now", "abhi", "aaj hi", "आज", "आज ही", "आज सुबह")):
         out["date"] = today.isoformat()
-        if any(w in lowered for w in ("just now", "abhi", "abhi abhi")):
+        if any(w in lowered or w in text for w in ("just now", "abhi", "abhi abhi", "गायब")):
             out["time"] = "recent / just now"
             out["time_approximate"] = True
     elif any(w in lowered for w in ("pichle hafte", "last week", "hafte")):
@@ -278,6 +335,20 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
             if b == "sbi":
                 patch["transaction.bank"] = "SBI"
             break
+    for hi, label in HINDI_BANKS.items():
+        if hi in t:
+            patch["transaction.bank"] = label
+            break
+
+    method = parse_method(t)
+    if method:
+        patch["transaction.method"] = method
+        if method == "UPI" and "incident.fraud_category" not in patch:
+            patch["incident.fraud_category"] = FraudType.UPI_FRAUD
+        if method == "bank transfer" and "incident.fraud_category" not in patch:
+            patch["incident.fraud_category"] = FraudType.BANK_TRANSFER
+        if method == "card" and "incident.fraud_category" not in patch:
+            patch["incident.fraud_category"] = FraudType.CARD_FRAUD
 
     for key, label in PLATFORMS.items():
         if key in lowered:
@@ -287,7 +358,7 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
                 patch["incident.fraud_category"] = FraudType.UPI_FRAUD
             break
 
-    if any(h in lowered for h in UPI_HINTS) or "upi" in lowered:
+    if any(h in lowered or h in t for h in UPI_HINTS) or "upi" in lowered:
         patch["transaction.method"] = "UPI"
         if "incident.fraud_category" not in patch:
             patch["incident.fraud_category"] = FraudType.UPI_FRAUD
@@ -336,7 +407,11 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
     if who:
         patch["incident.affected_person"] = who
 
-    if len(t) > 8:
+    name = parse_name(t)
+    if name:
+        patch["victim.name"] = name
+
+    if (len(t) > 8 and not is_greeting(t)) or LOSS_RE.search(t):
         patch["incident.description"] = t
 
     return patch
@@ -397,6 +472,29 @@ def bind_last_question(text: str, last_field: str | None, patch: dict[str, Any])
             patch["transaction.utr_unknown"] = True
         elif is_affirmative(text) or any(w in lowered for w in ("sms", "message", "pass hai")):
             patch["transaction.utr_available"] = True
+    elif last_field == "transaction.method":
+        m = parse_method(text)
+        if m:
+            patch["transaction.method"] = m
+            if m == "UPI":
+                patch.setdefault("incident.fraud_category", FraudType.UPI_FRAUD)
+            elif m == "bank transfer":
+                patch.setdefault("incident.fraud_category", FraudType.BANK_TRANSFER)
+    elif last_field == "financial_loss.amount" and "financial_loss.amount" not in patch:
+        digits = re.sub(r"[^\d]", "", text)
+        if digits.isdigit() and 100 <= int(digits) <= 100_000_000:
+            patch["financial_loss.amount"] = float(int(digits))
+            patch["financial_loss.occurred"] = True
+            patch["financial_loss.currency"] = "INR"
+    elif last_field == "victim.name":
+        name = parse_name(text) or (text.strip().strip(".।") if 1 < len(text.strip()) < 40 else None)
+        if name and not re.search(r"\d{6,}", name):
+            patch["victim.name"] = name
+    elif last_field == "suspect.phone":
+        if UNKNOWN_RE.search(text) or is_denial(text) or "नहीं" in text or "kuch nahi" in lowered or "कुछ नहीं" in text:
+            patch["suspect.phone"] = None
+            # presence via not_available is handled by ask skip; mark a note
+            patch.setdefault("evidence.notes", [])
     elif last_field == "story.link_clicked":
         if is_affirmative(text) or any(w in lowered or w in text for w in ("click", "दबाया", "dabaya")):
             patch.setdefault("incident.how_contacted", "website")
@@ -430,10 +528,14 @@ async def extract_grievance_information(
 ) -> dict[str, Any]:
     heuristic = heuristic_extract(transcript, call_started_at)
     heuristic = bind_last_question(transcript, last_field, heuristic)
-    llm = await llm_extract(transcript, current_public, call_started_at)
+    llm: dict[str, Any] = {}
+    if not is_greeting(transcript) and len(transcript.strip()) > 24:
+        llm = await llm_extract(transcript, current_public, call_started_at)
     merged = dict(heuristic)
     for k, v in llm.items():
         if v in (None, "", [], {}):
+            continue
+        if k in merged and merged[k] not in (None, "", [], {}, False):
             continue
         merged[k] = v
     return merged

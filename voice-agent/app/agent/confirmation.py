@@ -8,10 +8,14 @@ from app.agent.schema import Grievance
 from app.agent.question_engine import is_grievance_complete
 
 CONFIRM_RE = re.compile(
-    r"(haan|han|yes|yeah|yep|sahi|theek|correct|confirm|okay|\bok\b|bilkul|\bji\b|हाँ|हां|जी)",
+    r"(haan|han|yes|yeah|yep|sahi|theek|correct|confirm|okay|\bok\b|bilkul|\bji\b|"
+    r"हाँ|हां|जी|सही|बिल्कुल|ठीक|एकदम)",
     re.I,
 )
-DENY_RE = re.compile(r"(nahi|naah|galat|wrong|not correct|\bno\b|नहीं|ना|गलत)", re.I)
+DENY_RE = re.compile(
+    r"(nahi|galat|wrong|not correct|\bno\b|नहीं|गलत|change karo|change करो)",
+    re.I,
+)
 
 
 def is_affirmative(text: str) -> bool:
@@ -22,6 +26,13 @@ def is_affirmative(text: str) -> bool:
 
 def is_denial(text: str) -> bool:
     return bool(DENY_RE.search(text)) and not is_affirmative(text)
+
+
+def is_correction_request(text: str) -> bool:
+    """Denial of the confirmation summary — not 'phone nahi hai'."""
+    if is_affirmative(text) and not re.search(r"(गलत|galat|wrong)", text, re.I):
+        return False
+    return bool(re.search(r"(galat hai|wrong|not correct|सही नहीं|गलत है|\bchange\b)", text, re.I))
 
 
 def spoken_summary(grievance: Grievance) -> str:

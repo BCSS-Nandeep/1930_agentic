@@ -147,3 +147,50 @@ async def test_scenario_progresses_without_loss_loop(name, utterances):
     if name == "correction":
         assert s.grievance.financial_loss.amount in {45000, 50000}
     SESSIONS.drop(str(s.call_id))
+
+
+def test_hindi_method_bank_amount_date():
+    from app.agent.extraction import heuristic_extract, is_greeting
+
+    assert is_greeting("गुड मॉर्निंग")
+    assert heuristic_extract("गुड मॉर्निंग", "2026-08-18T10:00:00+00:00").get("incident.description") is None
+    p = heuristic_extract("बैंक ट्रांसफर", "2026-08-18T10:00:00+00:00")
+    assert p.get("transaction.method") == "bank transfer"
+    p = heuristic_extract("यूपीआई", "2026-08-18T10:00:00+00:00")
+    assert p.get("transaction.method") == "UPI"
+    p = heuristic_extract("एसबीआई बैंक फोनपे", "2026-08-18T10:00:00+00:00")
+    assert p.get("transaction.bank") == "SBI"
+    assert p.get("transaction.payment_platform") == "PhonePe"
+    p = heuristic_extract("हां जी बताओ आज यह गायब हुआ पैसा", "2026-08-18T10:00:00+00:00")
+    assert p.get("incident.date") == "2026-08-18"
+    p = heuristic_extract("मेरे नाम नदीप है", "2026-08-18T10:00:00+00:00")
+    assert p.get("victim.name")
+    from app.agent.confirmation import is_affirmative
+
+    assert is_affirmative("बिल्कुल सही है")
+    assert is_affirmative("सही है")
+
+
+@pytest.mark.asyncio
+async def test_live_hindi_morning_flow_confirms_once():
+    s, replies, fields = await _play(
+        [
+            "गुड मॉर्निंग",
+            "पैसा गया",
+            "5000",
+            "बैंक ट्रांसफर",
+            "यूपीआई",
+            "हां जी बताओ आज यह गायब हुआ पैसा",
+            "एसबीआई बैंक फोनपे",
+            "फोन नंबर कुछ नहीं है",
+            "मेरे नाम नदीप है",
+            "बिल्कुल सही है",
+        ]
+    )
+    assert s.grievance.financial_loss.amount == 5000
+    assert s.grievance.transaction.method == "UPI"
+    assert s.grievance.transaction.bank == "SBI"
+    assert s.grievance.incident.date == "2026-08-18"
+    assert s.grievance.confirmed is True
+    assert any("grievance ki jankari" in r.lower() or "taiyaar" in r.lower() for r in replies)
+    SESSIONS.drop(str(s.call_id))

@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     llm_model: str = "Qwen/Qwen2.5-7B-Instruct"
     llm_api_key: str = "not-needed"
     llm_timeout_seconds: float = 45.0
+    nlg_use_llm: bool = False
 
     tts_provider: str = "edge"
     tts_fallback: str = "espeak"

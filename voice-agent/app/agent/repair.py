@@ -13,4 +13,6 @@ def repair_stt(text: str) -> str:
         t = re.sub(r"\bling\b", "link", t, flags=re.I)
     t = re.sub(r"\bgpay\b", "Google Pay", t, flags=re.I)
     t = re.sub(r"\bphone pe\b", "PhonePe", t, flags=re.I)
+    t = re.sub(r"फोनपे\s*अप", "फोनपे", t)
+    t = re.sub(r"phonepe\s+ap\b", "PhonePe", t, flags=re.I)
     return t
