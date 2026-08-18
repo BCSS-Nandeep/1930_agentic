@@ -1,0 +1,77 @@
+"""Spoken confirmation summary. Completion requires victim confirmation."""
+
+from __future__ import annotations
+
+import re
+
+from app.agent.schema import Grievance
+from app.agent.question_engine import is_grievance_complete
+
+CONFIRM_RE = re.compile(
+    r"\b(haan|han|yes|yeah|yep|sahi|theek|correct|confirm|ok|okay|bilkul|ji)\b",
+    re.I,
+)
+DENY_RE = re.compile(r"\b(nahi|na|no|galat|wrong|not correct|change)\b", re.I)
+
+
+def is_affirmative(text: str) -> bool:
+    if DENY_RE.search(text) and not CONFIRM_RE.search(text):
+        return False
+    return bool(CONFIRM_RE.search(text))
+
+
+def is_denial(text: str) -> bool:
+    return bool(DENY_RE.search(text)) and not is_affirmative(text)
+
+
+def spoken_summary(grievance: Grievance) -> str:
+    g = grievance
+    amount = g.financial_loss.amount
+    if amount is None and g.financial_loss.amount_min is not None:
+        amt = f"lagbhag {g.financial_loss.amount_min:,.0f} se {g.financial_loss.amount_max:,.0f} rupaye"
+    elif amount is not None:
+        approx = "lagbhag " if g.financial_loss.approximate else ""
+        amt = f"{approx}₹{amount:,.0f}"
+    else:
+        amt = "amount specified nahi"
+    bank = g.transaction.bank or g.transaction.payment_platform or "bank/app specified nahi"
+    method = g.transaction.method or "method specified nahi"
+    when = " ".join(x for x in (g.incident.date, g.incident.time) if x) or "samay specified nahi"
+    cat = g.incident.fraud_category.value.replace("_", " ").title()
+    if not g.language.startswith("en"):
+        return (
+            f"Main aapki information confirm kar leta hoon. Ye {cat} ki grievance hai. "
+            f"{bank} se {method} ke through {amt} ka mamla hai, jo {when} hua. "
+            f"Kya ye sahi hai?"
+        )
+    return (
+        f"Let me confirm. This is a {cat} report involving {amt} via {method} "
+        f"at {bank}, around {when}. Is that correct?"
+    )
+
+
+def officer_summary(grievance: Grievance) -> str:
+    g = grievance
+    amount = g.financial_loss.amount
+    amt = f"approximately ₹{amount:,.0f}" if amount is not None else "an unspecified amount"
+    bits = [
+        f"Victim reports {g.incident.fraud_category.value.replace('_', ' ').lower()} involving {amt}.",
+    ]
+    if g.transaction.bank:
+        bits.append(f"Bank/app: {g.transaction.bank}.")
+    if g.transaction.method:
+        bits.append(f"Method: {g.transaction.method}.")
+    if g.incident.date or g.incident.time:
+        bits.append(f"When: {g.incident.date or ''} {g.incident.time or ''}".strip() + ".")
+    if g.incident.description:
+        bits.append("Victim narrative recorded.")
+    if g.transaction.utr or g.transaction.transaction_id:
+        bits.append("Transaction reference was provided.")
+    else:
+        bits.append("Transaction reference details were not available during the call.")
+    bits.append("This is a preliminary AI summary, not an official finding. Recovery is not confirmed.")
+    return " ".join(bits)
+
+
+def can_finalize(grievance: Grievance) -> bool:
+    return bool(grievance.confirmed and is_grievance_complete(grievance))

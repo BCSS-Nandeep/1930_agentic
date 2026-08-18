@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_env: str = "development"
+    debug: bool = True
+    log_level: str = "INFO"
+    debug_transcripts: bool = True
+
+    host: str = "0.0.0.0"
+    port: int = 8000
+
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_phone_number: str = ""
+    verify_twilio_signature: bool = True
+
+    public_base_url: str = ""
+    public_wss_url: str = ""
+
+    stt_provider: str = "faster_whisper"
+    whisper_model: str = "small"
+    whisper_device: str = "cpu"
+    whisper_compute_type: str = "int8"
+    indicconformer_enabled: bool = False
+    indicconformer_model_path: str = ""
+
+    llm_provider: str = "vllm"
+    llm_base_url: str = ""
+    llm_model: str = "Qwen/Qwen2.5-7B-Instruct"
+    llm_api_key: str = "not-needed"
+    llm_timeout_seconds: float = 45.0
+
+    tts_provider: str = "edge"
+    tts_fallback: str = "espeak"
+    tts_device: str = "cpu"
+    tts_voice: str = "hi-IN-SwaraNeural"
+    indicf5_model_path: str = ""
+
+    telephony_sample_rate: int = 8000
+    internal_sample_rate: int = 16000
+    telephony_codec: str = "mulaw"
+
+    vad_threshold: float = 0.45
+    vad_min_speech_ms: int = 250
+    vad_min_silence_ms: int = 700
+
+    default_language: str = "hi"
+    max_conversation_turns: int = 50
+    max_call_duration_seconds: int = 1800
+    max_failures: int = 3
+
+    grievance_output_dir: str = "./data/grievances"
+    call_log_dir: str = "./data/calls"
+
+    vllm_gpu_memory_utilization: float = 0.85
+    vllm_max_model_len: int = 4096
+
+    @property
+    def openai_compat_base_url(self) -> str:
+        raw = (self.llm_base_url or "").rstrip("/")
+        if not raw:
+            return ""
+        return raw if raw.endswith("/v1") else raw + "/v1"
+
+    @property
+    def llm_configured(self) -> bool:
+        return bool(self.openai_compat_base_url)
+
+    @property
+    def twilio_configured(self) -> bool:
+        return bool(self.twilio_account_sid and self.twilio_auth_token)
+
+    def grievance_dir(self) -> Path:
+        p = Path(self.grievance_output_dir)
+        if not p.is_absolute():
+            p = ROOT / p
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def call_log_dir_path(self) -> Path:
+        p = Path(self.call_log_dir)
+        if not p.is_absolute():
+            p = ROOT / p
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def public_stream_url(self, call_id: str = "") -> str:
+        if self.public_wss_url:
+            base = self.public_wss_url.rstrip("/")
+        else:
+            raw = self.public_base_url.rstrip("/")
+            if raw.startswith("https://"):
+                base = "wss://" + raw[len("https://") :] + "/api/twilio/media-stream"
+            elif raw.startswith("http://"):
+                base = "ws://" + raw[len("http://") :] + "/api/twilio/media-stream"
+            else:
+                base = "ws://127.0.0.1:8000/api/twilio/media-stream"
+        if call_id:
+            sep = "&" if "?" in base else "?"
+            return f"{base}{sep}call_id={call_id}"
+        return base
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

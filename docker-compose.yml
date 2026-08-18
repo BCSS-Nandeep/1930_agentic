@@ -65,8 +65,9 @@ services:
     env_file: .env
     environment:
       GRIEVANCE_API_URL: http://backend:8000
+      PORT: "8000"
     ports:
-      - "8100:8100"
+      - "8100:8000"
     depends_on:
       - backend
 

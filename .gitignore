@@ -12,7 +12,7 @@ node_modules/
 out/
 dist/
 data/
-storage/
+/storage/
 uploads/
 *.db
 *.sqlite
@@ -25,7 +25,7 @@ htmlcov/
 *.log
 pytest-out.txt
 scripts/e2e_result.txt
-models/
+/models/
 .cache/
 frontend/.next/
 frontend/node_modules/
