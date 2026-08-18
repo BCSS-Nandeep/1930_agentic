@@ -77,7 +77,18 @@ class Settings(BaseSettings):
         return raw if raw.endswith("/v1") else raw + "/v1"
 
     @property
+    def ollama_chat_url(self) -> str:
+        raw = (self.llm_base_url or "").rstrip("/")
+        if not raw:
+            return ""
+        if raw.endswith("/api/chat"):
+            return raw
+        return raw + "/api/chat"
+
+    @property
     def llm_configured(self) -> bool:
+        if self.llm_provider == "ollama":
+            return bool(self.ollama_chat_url)
         return bool(self.openai_compat_base_url)
 
     @property

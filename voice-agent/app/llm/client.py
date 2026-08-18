@@ -1,4 +1,4 @@
-"""OpenAI-compatible vLLM / Qwen client. No Qwen-specific APIs."""
+"""LLM client adapters for OpenAI-compatible endpoints and Ollama."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import json
 import re
 from abc import ABC, abstractmethod
 from typing import Any
+
+import httpx
 
 from app.config import get_settings
 from app.monitoring.logging import log_event
@@ -48,13 +50,56 @@ class OpenAILLMProvider(LLMProvider):
             return None
 
 
+class OllamaLLMProvider(LLMProvider):
+    async def generate(self, system: str, user: str, max_tokens: int = 400) -> str | None:
+        s = get_settings()
+        if not s.llm_configured:
+            return None
+        import time
+
+        t0 = time.perf_counter()
+        payload = {
+            "model": s.llm_model,
+            "stream": False,
+            "options": {
+                "temperature": 0.2,
+                "num_predict": max_tokens,
+            },
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=s.llm_timeout_seconds) as client:
+                r = await client.post(s.ollama_chat_url, json=payload)
+                r.raise_for_status()
+                data = r.json()
+            text = (
+                (data.get("message") or {}).get("content")
+                or data.get("response")
+                or ""
+            ).strip()
+            metrics.observe_llm((time.perf_counter() - t0) * 1000)
+            log_event("LLM", "response_ready", provider="ollama", ms=int((time.perf_counter() - t0) * 1000))
+            return text or None
+        except Exception as exc:
+            metrics.llm_errors += 1
+            log_event("LLM", "error", provider="ollama", error=str(exc)[:200])
+            return None
+
+
 _provider: LLMProvider | None = None
 
 
 def get_llm() -> LLMProvider:
     global _provider
     if _provider is None:
-        _provider = OpenAILLMProvider()
+        provider = get_settings().llm_provider.lower().strip()
+        if provider == "ollama":
+            _provider = OllamaLLMProvider()
+        else:
+            _provider = OpenAILLMProvider()
     return _provider
 
 

@@ -31,7 +31,21 @@ pip install faster-whisper
 python scripts/download_models.py --whisper small
 ```
 
-## 6. vLLM (optional GPU)
+## 6. LLM setup
+
+### Ollama on your network
+
+If you want to use the provided Ollama host:
+
+```env
+LLM_PROVIDER=ollama
+LLM_BASE_URL=http://172.16.218.135:11434
+LLM_MODEL=qwen2.5:7b
+```
+
+The voice agent will call Ollama's `POST /api/chat`.
+
+### vLLM (optional GPU)
 
 ```bash
 python -m vllm.entrypoints.openai.api_server \
@@ -40,7 +54,13 @@ python -m vllm.entrypoints.openai.api_server \
   --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION:-0.85}"
 ```
 
-Set `LLM_BASE_URL=http://127.0.0.1:8001/v1` and `LLM_MODEL=Qwen/Qwen2.5-7B-Instruct`.
+Set:
+
+```env
+LLM_PROVIDER=vllm
+LLM_BASE_URL=http://127.0.0.1:8001/v1
+LLM_MODEL=Qwen/Qwen2.5-7B-Instruct
+```
 
 Without vLLM the agent uses heuristic extraction + template questions.
 
