@@ -43,8 +43,12 @@ def apply_patch(grievance: Grievance, patch: dict[str, Any], reason: str = "extr
             previous = getattr(obj, parts[-1])
         except AttributeError:
             continue
-        if key == "incident.description" and isinstance(previous, str) and previous and len(previous) > len(str(value)):
-            continue
+        if key == "incident.description" and isinstance(previous, str) and previous:
+            incoming = str(value).strip()
+            if incoming and incoming not in previous:
+                value = (previous + " " + incoming).strip()
+            else:
+                continue
         try:
             previous, new = _set_path(grievance, key, value)
         except (AttributeError, ValidationError):

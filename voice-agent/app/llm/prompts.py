@@ -53,13 +53,22 @@ REPHRASE_SYSTEM = (
 )
 
 GREETING_HI = (
-    "Namaste. Aap Uttarakhand cyber-fraud grievance service se jude hain. "
-    "Main aapki complaint ki jankari collect karne mein madad karunga. "
-    "Kripya OTP, PIN, password ya CVV share na karein. Aapke saath kya hua hai?"
+    "Namaste. Main aapki cyber-fraud shikayat ki jankari darj karne mein madad karunga. "
+    "Kripya OTP, PIN, password ya CVV share na karein. "
+    "Aapko jo hua hai, apne shabdon mein batayein."
+)
+
+NLG_SYSTEM = (
+    SYSTEM_ROLE
+    + "\nThe application already chose the next conversational action and target field. "
+    "Rewrite the draft as at most two short spoken sentences: a brief acknowledgement if useful, "
+    "then exactly one question for the target field. Do not thank the victim. "
+    "Do not ask any field already listed as known. Return only the spoken text."
 )
 
 CLOSING_HI = (
-    "Dhanyavaad. Maine aapki grievance ki jankari note kar li hai. "
+    "Maine aapki grievance ki jankari taiyaar kar li hai. "
+    "Yeh official 1930 ya NCRP registration nahi hai. "
     "Aapke paas jo transaction messages, screenshots ya anya evidence hain, unhe sambhal kar rakhein."
 )
 

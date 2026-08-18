@@ -8,10 +8,10 @@ from app.agent.schema import Grievance
 from app.agent.question_engine import is_grievance_complete
 
 CONFIRM_RE = re.compile(
-    r"\b(haan|han|yes|yeah|yep|sahi|theek|correct|confirm|ok|okay|bilkul|ji)\b",
+    r"(haan|han|yes|yeah|yep|sahi|theek|correct|confirm|okay|\bok\b|bilkul|\bji\b|हाँ|हां|जी)",
     re.I,
 )
-DENY_RE = re.compile(r"\b(nahi|na|no|galat|wrong|not correct|change)\b", re.I)
+DENY_RE = re.compile(r"(nahi|naah|galat|wrong|not correct|\bno\b|नहीं|ना|गलत)", re.I)
 
 
 def is_affirmative(text: str) -> bool:
@@ -40,9 +40,9 @@ def spoken_summary(grievance: Grievance) -> str:
     cat = g.incident.fraud_category.value.replace("_", " ").title()
     if not g.language.startswith("en"):
         return (
-            f"Main aapki information confirm kar leta hoon. Ye {cat} ki grievance hai. "
-            f"{bank} se {method} ke through {amt} ka mamla hai, jo {when} hua. "
-            f"Kya ye sahi hai?"
+        f"Main aapki jankari ek baar sankshep mein confirm kar leta hoon. Ye {cat} ki grievance hai. "
+        f"{bank} se {method} ke through {amt} ka mamla hai, jo {when} hua. "
+        f"Kya ye sahi hai?"
         )
     return (
         f"Let me confirm. This is a {cat} report involving {amt} via {method} "

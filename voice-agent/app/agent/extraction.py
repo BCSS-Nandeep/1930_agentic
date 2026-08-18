@@ -27,7 +27,7 @@ DEV_ONES = {
 
 UPI_HINTS = ("upi", "gpay", "google pay", "phonepe", "phone pe", "paytm", "bhim", "ybl", "@oksbi", "@apl")
 CARD_HINTS = ("debit card", "credit card", "atm card", "card", "debit", "credit", "cvv", "swipe")
-PHISH_HINTS = ("phishing", "link", "website", "sms mein link", "whatsapp link", "email")
+PHISH_HINTS = ("phishing", "otp link", "kyc link", "fake website", "phishing link")
 KYC_HINTS = ("kyc", "केवाईसी", "kyc update", "account freeze kyc")
 INVEST_HINTS = ("investment", "trading", "crypto", "forex", "profit", "telegram", "tips")
 JOB_HINTS = ("job", "naukri", "registration fee", "work from home")
@@ -76,17 +76,27 @@ PHONE_RE = re.compile(r"\b(?:\+91[-\s]?)?[6-9]\d{9}\b")
 URL_RE = re.compile(r"https?://[^\s]+|www\.[^\s]+", re.I)
 
 UNKNOWN_RE = re.compile(
-    r"\b(nahi pata|nahi hai|don't know|do not know|unknown|no idea|not sure|yaad nahi)\b",
+    r"(nahi pata|nahi hai|don't know|do not know|unknown|no idea|not sure|yaad nahi|नहीं पता|याद नहीं)",
     re.I,
 )
 NO_LOSS_RE = re.compile(
-    r"\b(paise nahi|nahi bheje|no money|not transferred|attempt|koshish|nahi diye)\b",
+    r"(paise nahi|nahi bheje|no money|not transferred|sirf koshish|only attempt|nahi diye|पैसे नहीं|नहीं भेजे)",
+    re.I,
+)
+LOSS_RE = re.compile(
+    r"(chale gaye|chal gaye|paise gaye|paisa gaya|nikal gaye|debit ho|unauthorized|"
+    r"cut ho gaye|transfer ho gaye|loss hua|fraud ho gaya|पैसे चले|पैसे गए|पैसे निकल|"
+    r"रकम गई|रकम गयी|पैसा गया|कट गए|कट गया)",
     re.I,
 )
 
 WORD_AMOUNT = {
     "pachaas hazaar": 50000, "pachas hazaar": 50000, "fifty thousand": 50000,
     "पचास हजार": 50000, "pachis hazaar": 25000, "pachees hazaar": 25000,
+    "पच्चीस हजार": 25000, "twenty five thousand": 25000, "das hazaar": 10000,
+    "ten thousand": 10000, "ek lakh": 100000, "one lakh": 100000, "1 lakh": 100000,
+    "bees hazaar": 20000, "chaalis hazaar": 40000, "chalis hazaar": 40000,
+    "पैंतालीस हजार": 45000, "paintalis hazaar": 45000, "pentalis hazaar": 45000,
     "पच्चीस हजार": 25000, "twenty five thousand": 25000, "das hazaar": 10000,
     "ten thousand": 10000, "ek lakh": 100000, "one lakh": 100000, "1 lakh": 100000,
     "bees hazaar": 20000, "chaalis hazaar": 40000, "chalis hazaar": 40000,
@@ -121,13 +131,12 @@ def classify_fraud(text: str) -> FraudType:
     ]
     for ft, hints in pairs:
         scores[ft] = sum(1 for h in hints if h in t)
-    if "transfer" in t or "transaction" in t or "chale gaye" in t or "nikal" in t:
+    if "transfer" in t or "transaction" in t or "chale gaye" in t or "nikal" in t or "पैसे चले" in t:
         if scores[FraudType.UPI_FRAUD] or any(h in t for h in UPI_HINTS):
             scores[FraudType.UPI_FRAUD] += 1
         elif scores[FraudType.BANK_TRANSFER]:
             scores[FraudType.BANK_TRANSFER] += 1
-        else:
-            scores[FraudType.UPI_FRAUD] += 1
+        # Do not default unknown money-loss stories to UPI.
     best = max(scores, key=scores.get)
     if scores[best] == 0:
         if any(w in t for w in ("fraud", "scam", "dhokha", "thug", "online")):
@@ -252,6 +261,8 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
         patch["financial_loss.approximate"] = True
     if NO_LOSS_RE.search(t) and "amount" not in amt:
         patch["financial_loss.occurred"] = False
+    elif LOSS_RE.search(t) and "financial_loss.occurred" not in patch:
+        patch["financial_loss.occurred"] = True
 
     when = _parse_when(t, call_started_at)
     if "date" in when:
@@ -285,8 +296,12 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
     if utr:
         patch["transaction.utr"] = utr.group(1)
         patch["transaction.transaction_id"] = utr.group(1)
-    elif UNKNOWN_RE.search(t) and any(w in lowered for w in ("utr", "transaction id", "txn")):
+    elif UNKNOWN_RE.search(t) and any(w in lowered for w in ("utr", "transaction id", "txn", "id")):
         patch["transaction.utr_unknown"] = True
+    elif any(w in lowered for w in ("sms mein", "sms me", "message mein", "pass hai", "available hai", "sms में")) and any(
+        w in lowered for w in ("utr", "transaction", "id", "haan", "hai")
+    ):
+        patch["transaction.utr_available"] = True
 
     upi = UPI_ID_RE.search(t)
     if upi:
@@ -314,10 +329,77 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
             patch["incident.how_contacted"] = "email"
         elif "call" in lowered or "phone" in lowered:
             patch["incident.how_contacted"] = "phone call"
+    elif any(w in lowered or w in t for w in ("website", "वेबसाइट", "link", "लिंक")):
+        patch["incident.how_contacted"] = "website"
 
-    if len(t) > 12:
+    who = _affected_person(lowered, t)
+    if who:
+        patch["incident.affected_person"] = who
+
+    if len(t) > 8:
         patch["incident.description"] = t
 
+    return patch
+
+
+def _affected_person(lowered: str, original: str) -> str | None:
+    pairs = (
+        ("bhai", "brother"),
+        ("भाई", "brother"),
+        ("behen", "sister"),
+        ("बहन", "sister"),
+        ("wife", "wife"),
+        ("पत्नी", "wife"),
+        ("papa", "father"),
+        ("pita", "father"),
+        ("पिता", "father"),
+        ("maa", "mother"),
+        ("माँ", "mother"),
+        ("mummy", "mother"),
+    )
+    for needle, label in pairs:
+        if needle in lowered or needle in original:
+            return label
+    return None
+
+
+def extract_narrative(text: str) -> dict[str, Any]:
+    t = _norm(text)
+    lowered = t.lower()
+    cues: dict[str, Any] = {}
+    if any(w in lowered or w in t for w in ("website", "वेबसाइट", "web site", "साइट")):
+        cues["website_mentioned"] = True
+    if any(w in lowered or w in t for w in ("link", "लिंक", "url")):
+        cues["link_mentioned"] = True
+    if any(w in lowered or w in t for w in ("click", "klik", "दबाया", "dabaya", "clicked", "क्लिक")):
+        cues["link_clicked"] = True
+    if LOSS_RE.search(t):
+        cues["money_mentioned"] = True
+    who = _affected_person(lowered, t)
+    if who:
+        cues["affected_person"] = who
+    return cues
+
+
+def bind_last_question(text: str, last_field: str | None, patch: dict[str, Any]) -> dict[str, Any]:
+    if not last_field:
+        return patch
+    from app.agent.confirmation import is_affirmative, is_denial
+
+    lowered = text.lower()
+    if last_field == "financial_loss.occurred":
+        if is_affirmative(text) or LOSS_RE.search(text):
+            patch.setdefault("financial_loss.occurred", True)
+        elif is_denial(text) or NO_LOSS_RE.search(text):
+            patch.setdefault("financial_loss.occurred", False)
+    elif last_field == "transaction.utr":
+        if UNKNOWN_RE.search(text) or (is_denial(text) and "sms" not in lowered):
+            patch["transaction.utr_unknown"] = True
+        elif is_affirmative(text) or any(w in lowered for w in ("sms", "message", "pass hai")):
+            patch["transaction.utr_available"] = True
+    elif last_field == "story.link_clicked":
+        if is_affirmative(text) or any(w in lowered or w in text for w in ("click", "दबाया", "dabaya")):
+            patch.setdefault("incident.how_contacted", "website")
     return patch
 
 
@@ -344,8 +426,10 @@ async def extract_grievance_information(
     transcript: str,
     current_public: dict[str, Any],
     call_started_at: str,
+    last_field: str | None = None,
 ) -> dict[str, Any]:
     heuristic = heuristic_extract(transcript, call_started_at)
+    heuristic = bind_last_question(transcript, last_field, heuristic)
     llm = await llm_extract(transcript, current_public, call_started_at)
     merged = dict(heuristic)
     for k, v in llm.items():

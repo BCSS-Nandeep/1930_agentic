@@ -35,7 +35,10 @@ async def _run() -> None:
         if user.lower() in {"quit", "exit", "q"}:
             break
         result = await agent.turn(state, user)
-        print("Agent:", result.reply)
+        if state.last_debug:
+            print(state.last_debug)
+        else:
+            print("Agent:", result.reply)
         if result.debug.get("patch"):
             print("  extracted:", json.dumps(result.debug["patch"], ensure_ascii=False))
         if result.done:

@@ -41,7 +41,7 @@ SPECS: tuple[FieldSpec, ...] = (
     ),
     FieldSpec(
         "incident.date",
-        1,
+        5,
         "Aapko ye transaction ya ghatna kab pata chali?",
         "When did you notice this incident?",
         required_when_loss=True,
@@ -64,11 +64,12 @@ SPECS: tuple[FieldSpec, ...] = (
     ),
     FieldSpec(
         "transaction.bank",
-        3,
+        5,
         "Kaun sa bank ya payment app tha?",
         "Which bank or payment app was used?",
         required_when_loss=True,
         skip_if_no_loss=True,
+        optional=True,
     ),
     FieldSpec(
         "transaction.utr",
@@ -157,7 +158,12 @@ def _get(grievance: Grievance, key: str):
 
 def _field_present(grievance: Grievance, spec: FieldSpec) -> bool:
     if spec.key == "transaction.utr":
-        return bool(grievance.transaction.utr or grievance.transaction.transaction_id or grievance.transaction.utr_unknown)
+        return bool(
+            grievance.transaction.utr
+            or grievance.transaction.transaction_id
+            or grievance.transaction.utr_unknown
+            or grievance.transaction.utr_available
+        )
     if spec.key == "incident.fraud_category":
         return grievance.incident.fraud_category != FraudType.UNKNOWN
     if spec.key == "financial_loss.occurred":
@@ -174,9 +180,9 @@ def _field_present(grievance: Grievance, spec: FieldSpec) -> bool:
 
 def _applies(spec: FieldSpec, grievance: Grievance) -> bool:
     loss = grievance.financial_loss.occurred
-    if spec.skip_if_no_loss and loss is False:
+    if spec.skip_if_no_loss and loss is not True:
         return False
-    if spec.required_when_loss and loss is False:
+    if spec.required_when_loss and loss is not True:
         return False
     if spec.types is not None and grievance.incident.fraud_category not in spec.types:
         if grievance.incident.fraud_category == FraudType.UNKNOWN:
@@ -219,12 +225,12 @@ def select_next_question(grievance: Grievance, asked: set[str], language: str) -
             continue
         if _field_present(grievance, spec):
             continue
-        if spec.key in asked and spec.optional:
+        if spec.key in asked:
             continue
         candidates.append(spec)
     if not candidates:
         return None, None
-    candidates.sort(key=lambda s: (s.priority, 1 if s.optional else 0))
+    candidates.sort(key=lambda s: (1 if s.optional else 0, s.priority))
     spec = candidates[0]
     q = spec.question_hi if not language.startswith("en") else spec.question_en
     return spec.key, q

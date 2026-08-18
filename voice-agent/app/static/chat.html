@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Uttarakhand grievance agent (POC)</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: #f4f1ea;
+      color: #1c1917;
+    }
+    header {
+      background: #1f3d2b;
+      color: #f4f1ea;
+      padding: 1rem 1.25rem;
+    }
+    header h1 { margin: 0; font-size: 1.1rem; font-weight: 600; }
+    header p { margin: 0.35rem 0 0; font-size: 0.85rem; opacity: 0.85; }
+    header p a { color: #fde68a; }
+    #https-banner {
+      display: none;
+      background: #7c2d12;
+      color: #fff;
+      padding: 0.7rem 1.25rem;
+      font-size: 0.92rem;
+    }
+    #https-banner a { color: #fde68a; font-weight: 700; }
+    main {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      height: calc(100vh - 4.5rem);
+    }
+    #log {
+      flex: 1;
+      overflow: auto;
+      background: #fff;
+      border: 1px solid #d6d3cd;
+      border-radius: 10px;
+      padding: 1rem;
+    }
+    .msg { margin: 0 0 0.85rem; line-height: 1.45; }
+    .msg .who { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; margin-bottom: 0.2rem; }
+    .agent .who { color: #1f3d2b; }
+    .you .who { color: #7c2d12; }
+    form {
+      display: flex;
+      gap: 0.5rem;
+      margin-top: 0.75rem;
+      align-items: center;
+    }
+    input[type="text"] {
+      flex: 1;
+      padding: 0.7rem 0.8rem;
+      border: 1px solid #a8a29e;
+      border-radius: 8px;
+      font-size: 1rem;
+    }
+    button {
+      background: #1f3d2b;
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      padding: 0.7rem 1rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.5; cursor: wait; }
+    #mic {
+      min-width: 3rem;
+      padding: 0.7rem 0.85rem;
+    }
+    #mic.listening {
+      background: #b91c1c;
+      animation: pulse 1s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      50% { opacity: 0.7; }
+    }
+    #status {
+      margin-top: 0.4rem;
+      min-height: 1.2rem;
+      font-size: 0.82rem;
+      color: #57534e;
+    }
+    pre {
+      background: #1c1917;
+      color: #e7e5e4;
+      padding: 0.75rem;
+      border-radius: 8px;
+      overflow: auto;
+      font-size: 0.78rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Uttarakhand cyber-fraud grievance agent</h1>
+    <p>POC — not official 1930 / NCRP. Mic se bolein, ya type karein. Hindi / Hinglish.</p>
+  </header>
+  <div id="https-banner">
+    Microphone HTTP par kaam nahi karta.
+    Voice ke liye yeh URL kholen:
+    <a id="https-link" href="https://172.16.218.135:8443/">https://172.16.218.135:8443/</a>
+    → Advanced → Proceed → Allow microphone → Mic.
+  </div>
+  <main>
+    <div id="log"></div>
+    <form id="f">
+      <button id="mic" type="button" title="Bolna shuru / band">Mic</button>
+      <input id="t" type="text" autocomplete="off" placeholder="Boliye, ya yahan type karein…" />
+      <button id="send" type="submit">Send</button>
+    </form>
+    <div id="status"></div>
+  </main>
+  <script>
+    const log = document.getElementById("log");
+    const form = document.getElementById("f");
+    const input = document.getElementById("t");
+    const micBtn = document.getElementById("mic");
+    const sendBtn = document.getElementById("send");
+    const statusEl = document.getElementById("status");
+    const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let sessionId = null;
+    let busy = false;
+    let listening = false;
+    let rec = null;
+
+    function setStatus(t) { statusEl.textContent = t || ""; }
+
+    function add(who, text, extra) {
+      const d = document.createElement("div");
+      d.className = "msg " + (who === "Agent" ? "agent" : "you");
+      d.innerHTML = "<div class='who'>" + who + "</div>";
+      const p = document.createElement("div");
+      p.textContent = text;
+      d.appendChild(p);
+      if (extra) d.appendChild(extra);
+      log.appendChild(d);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function pickHindiVoice() {
+      const voices = speechSynthesis.getVoices();
+      return (
+        voices.find((v) => v.lang === "hi-IN") ||
+        voices.find((v) => (v.lang || "").startsWith("hi")) ||
+        voices.find((v) => /hindi/i.test(v.name)) ||
+        null
+      );
+    }
+
+    function speak(text) {
+      if (!window.speechSynthesis || !text) return;
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "hi-IN";
+      u.rate = 0.95;
+      const voice = pickHindiVoice();
+      if (voice) u.voice = voice;
+      speechSynthesis.speak(u);
+    }
+    speechSynthesis.onvoiceschanged = pickHindiVoice;
+
+    async function send(text, fromVoice) {
+      if (busy) return;
+      busy = true;
+      sendBtn.disabled = true;
+      micBtn.disabled = true;
+      try {
+        const r = await fetch("/api/dev/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: sessionId, text }),
+        });
+        if (!r.ok) {
+          const err = await r.json().catch(() => ({ detail: r.statusText }));
+          add("Agent", "Error: " + (err.detail || r.status));
+          if (r.status === 404) sessionId = null;
+          return;
+        }
+        const data = await r.json();
+        sessionId = data.session_id;
+        add("Agent", data.reply);
+        speak(data.reply);
+        if (data.grievance) {
+          const pre = document.createElement("pre");
+          pre.textContent = JSON.stringify(data.grievance, null, 2);
+          add("Agent", "Grievance saved. You can start again by sending another message.", pre);
+          sessionId = null;
+        }
+      } catch (e) {
+        add("Agent", "Network error: " + e);
+      } finally {
+        busy = false;
+        sendBtn.disabled = false;
+        micBtn.disabled = false;
+        if (!fromVoice) input.focus();
+      }
+    }
+
+    function stopListen() {
+      listening = false;
+      micBtn.classList.remove("listening");
+      micBtn.textContent = "Mic";
+      setStatus("");
+      try { rec && rec.stop(); } catch (_) {}
+    }
+
+    const voiceUrl = "https://172.16.218.135:8443/";
+    if (!window.isSecureContext) {
+      document.getElementById("https-banner").style.display = "block";
+    }
+
+    function startListen() {
+      if (!Rec) {
+        add("Agent", "Is browser mein speech recognition nahi hai. Chrome use karein.");
+        return;
+      }
+      if (!window.isSecureContext) {
+        add("Agent", "Microphone ke liye HTTPS chahiye. Yeh kholen: " + voiceUrl + "  (Advanced → Proceed, phir Mic allow karein.)");
+        window.location.href = voiceUrl;
+        return;
+      }
+      rec = new Rec();
+      rec.lang = "hi-IN";
+      rec.interimResults = true;
+      rec.continuous = false;
+      rec.onstart = () => {
+        listening = true;
+        micBtn.classList.add("listening");
+        micBtn.textContent = "Stop";
+        setStatus("Sun raha hoon… boliye.");
+      };
+      rec.onerror = (ev) => {
+        stopListen();
+        if (ev.error === "not-allowed") {
+          add("Agent", "Microphone permission blocked. Browser address bar mein mic allow karein.");
+        } else if (ev.error !== "aborted" && ev.error !== "no-speech") {
+          add("Agent", "Mic error: " + ev.error);
+        }
+      };
+      rec.onend = () => stopListen();
+      rec.onresult = (ev) => {
+        let finalText = "";
+        let interim = "";
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const t = ev.results[i][0].transcript;
+          if (ev.results[i].isFinal) finalText += t;
+          else interim += t;
+        }
+        if (interim) setStatus(interim);
+        const spoken = (finalText || interim).trim();
+        if (ev.results[ev.results.length - 1].isFinal && spoken) {
+          stopListen();
+          add("You", spoken);
+          input.value = "";
+          send(spoken, true);
+        }
+      };
+      rec.start();
+    }
+
+    micBtn.addEventListener("click", () => {
+      if (busy) return;
+      if (listening) stopListen();
+      else startListen();
+    });
+
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const text = input.value.trim();
+      if (!text) return;
+      add("You", text);
+      input.value = "";
+      send(text, false);
+    });
+
+    send("", false);
+  </script>
+</body>
+</html>

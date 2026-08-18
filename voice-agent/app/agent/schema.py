@@ -52,6 +52,7 @@ class Incident(BaseModel):
     time: str | None = None
     description: str | None = None
     how_contacted: str | None = None
+    affected_person: str | None = None
     date_approximate: bool = False
     time_approximate: bool = False
 
@@ -76,6 +77,7 @@ class TransactionInfo(BaseModel):
     beneficiary_details: str | None = None
     payment_platform: str | None = None
     utr_unknown: bool = False
+    utr_available: bool = False
 
 
 class Suspect(BaseModel):
@@ -138,6 +140,7 @@ class Grievance(BaseModel):
                 "time": self.incident.time,
                 "description": self.incident.description,
                 "how_contacted": self.incident.how_contacted,
+                "affected_person": self.incident.affected_person,
             },
             "financial_loss": {
                 "occurred": self.financial_loss.occurred,
@@ -157,6 +160,8 @@ class Grievance(BaseModel):
                 "upi_id": self.transaction.upi_id,
                 "merchant": self.transaction.merchant,
                 "beneficiary_details": self.transaction.beneficiary_details,
+                "utr_unknown": self.transaction.utr_unknown or None,
+                "utr_available": True if self.transaction.utr_available else None,
             },
             "suspect": {
                 "name": self.suspect.name,

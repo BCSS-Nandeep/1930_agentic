@@ -6,16 +6,20 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 load_dotenv(Path(__file__).resolve().parents[1].parent / ".env")
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from app.api.debug import router as debug_router
+from app.api.dev_web import router as dev_web_router
 from app.api.health import router as health_router
 from app.api.twilio import router as twilio_router
 from app.config import get_settings
 from app.monitoring.logging import log_event, setup_logging
 from app.pipeline.media_loop import warmup_greeting
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 @asynccontextmanager
@@ -46,16 +50,23 @@ app.add_middleware(
 )
 app.include_router(health_router)
 app.include_router(debug_router)
+app.include_router(dev_web_router)
 app.include_router(twilio_router)
 
 
 @app.get("/")
 async def root():
+    return FileResponse(STATIC_DIR / "chat.html")
+
+
+@app.get("/api")
+async def api_info():
     return {
         "service": "uttarakhand-voice-grievance",
         "health": "/health",
+        "chat": "/",
+        "chat_api": "POST /api/dev/chat",
         "twilio_voice": "POST /api/twilio/incoming",
         "media": "WS /api/twilio/media-stream",
-        "dev_chat": "python -m app.dev_chat",
         "not_official_1930": True,
     }

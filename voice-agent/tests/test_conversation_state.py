@@ -53,3 +53,16 @@ async def test_incomplete_cannot_finalize_without_confirm():
     assert r.done is False
     assert s.grievance.confirmed is False
     SESSIONS.drop(str(s.call_id))
+
+
+@pytest.mark.asyncio
+async def test_web_chat_greeting_and_turn():
+    from app.api.dev_web import ChatIn, dev_web_chat
+
+    greet = await dev_web_chat(ChatIn(text=""))
+    assert greet.session_id
+    assert "Namaste" in greet.reply or "grievance" in greet.reply.lower()
+    turn = await dev_web_chat(ChatIn(session_id=greet.session_id, text="Mere account se 50000 rupaye chale gaye."))
+    assert turn.done is False
+    assert turn.reply
+    SESSIONS.drop(greet.session_id)

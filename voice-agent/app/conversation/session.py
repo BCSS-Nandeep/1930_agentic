@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from app.agent.schema import Grievance
+from app.agent.facts import FactMemory
+from app.agent.state import ConversationPhase, NarrativeCues
 from app.config import get_settings
 
 
@@ -29,6 +31,13 @@ class ConversationState:
     start_time: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     end_time: str | None = None
     disconnect_reason: str = ""
+    phase: ConversationPhase = ConversationPhase.DISCOVERY
+    narrative: NarrativeCues = field(default_factory=NarrativeCues)
+    facts: FactMemory = field(default_factory=FactMemory)
+    last_agent_questions: list[str] = field(default_factory=list)
+    ask_counts: dict[str, int] = field(default_factory=dict)
+    turn_index: int = 0
+    last_debug: str = ""
 
     def __post_init__(self) -> None:
         self.grievance.call_id = self.call_id
@@ -76,7 +85,9 @@ class SessionStore:
             "language": st.language,
             "greeted": st.greeted,
             "awaiting_confirmation": st.awaiting_confirmation,
+            "phase": st.phase.value,
             "asked_questions": sorted(st.asked_questions),
+            "facts": st.facts.dump(),
             "grievance": st.grievance.dump_public(),
             "turns": len(st.messages),
         }

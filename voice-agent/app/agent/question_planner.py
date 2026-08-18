@@ -1,0 +1,162 @@
+"""Next-best question / follow-up. Field identity is the semantic question id."""
+
+from __future__ import annotations
+
+from app.agent.dialogue_policy import ConversationAction, ConversationDecision
+from app.agent.question_engine import (
+    SPECS,
+    _applies,
+    _field_present,
+    get_missing_required_fields,
+    is_grievance_complete,
+)
+from app.agent.schema import FraudType, Grievance
+from app.conversation.session import ConversationState
+
+
+FOLLOWUP_WEBSITE = "story.website_aftermath"
+FOLLOWUP_AFTER_CLICK = "story.after_click"
+FOLLOWUP_LINK_CLICK = "story.link_clicked"
+
+TEMPLATES_HI = {
+    FOLLOWUP_WEBSITE: "Us website par jaane ke baad kya hua?",
+    FOLLOWUP_AFTER_CLICK: "Theek hai. Link par click karne ke baad aapke saath kya hua?",
+    FOLLOWUP_LINK_CLICK: "Theek hai. Kya aapne us link par click kiya tha?",
+    "incident.description": "Kripya apne shabdon mein batayein aapke saath kya hua.",
+    "incident.fraud_category": "Ye kis tarah ki dhokhadhadi lagi — UPI, card, phishing, KYC, investment, ya kuch aur?",
+    "financial_loss.occurred": "Kya koi paisa gaya, ya sirf koshish hui thi?",
+    "incident.date": "Yeh ghatna ya transaction kab hua, ya aapko kab pata chala?",
+    "financial_loss.amount": "Lagbhag kitni rakaam gayi, rupaye mein?",
+    "transaction.method": "Paise kaise gaye — UPI, bank transfer, card, ya kuch aur?",
+    "transaction.bank": "Kaun sa bank ya payment app tha?",
+    "transaction.utr": "Kya aapke paas us transaction ka UTR ya transaction ID hai?",
+    "transaction.upi_id": "Agar yaad ho to jis UPI ID par paise gaye wo bata sakte hain?",
+    "incident.how_contacted": "Aapse kaise contact hua — call, SMS, WhatsApp, email, ya website?",
+    "suspect.website": "Koi website, link, ya app ka naam yaad hai?",
+    "suspect.claimed_organization": "Unhone kis sanstha ya bank ka naam liya tha?",
+    "transaction.payment_platform": "Payment ya investment kis platform ya app par hua?",
+    "suspect.phone": "Agar unka phone number ho to bata sakte hain, nahi to koi baat nahi.",
+    "victim.name": "Grievance record ke liye aapka naam le sakta hoon?",
+}
+
+TEMPLATES_EN = {
+    FOLLOWUP_WEBSITE: "What happened after you went to that website?",
+    FOLLOWUP_AFTER_CLICK: "Okay. What happened after you clicked the link?",
+    FOLLOWUP_LINK_CLICK: "Did you click that link?",
+    "incident.description": "In your own words, what happened?",
+    "incident.fraud_category": "What kind of incident was this — UPI, card, phishing, KYC, investment, or something else?",
+    "financial_loss.occurred": "Was any money lost, or was it only an attempt?",
+    "incident.date": "When did this happen, or when did you notice it?",
+    "financial_loss.amount": "Approximately how much money was involved?",
+    "transaction.method": "How was the money sent — UPI, bank transfer, card, or something else?",
+    "transaction.bank": "Which bank or payment app was used?",
+    "transaction.utr": "Do you have a UTR or transaction ID for that payment?",
+    "transaction.upi_id": "If you remember, what UPI ID was the money sent to?",
+    "incident.how_contacted": "How were you contacted — call, SMS, WhatsApp, email, or a website?",
+    "suspect.website": "Do you remember any website, link, or app name?",
+    "suspect.phone": "If you have their phone number you can share it, otherwise that is fine.",
+    "victim.name": "May I have your name for the grievance record?",
+    "suspect.claimed_organization": "Which organisation or bank did they claim to represent?",
+    "transaction.payment_platform": "Which platform or app was used?",
+}
+
+
+def _t(key: str, language: str) -> str:
+    table = TEMPLATES_EN if language.startswith("en") else TEMPLATES_HI
+    return table.get(key) or TEMPLATES_HI.get(key, "Kripya thoda aur batayein.")
+
+
+def _already_asked(state: ConversationState, key: str) -> bool:
+    return key in state.asked_questions or key == state.last_question_field
+
+
+def plan_discovery_followup(state: ConversationState) -> ConversationDecision | None:
+    """Narrative-first: continue the story before a questionnaire slot."""
+    n = state.narrative
+    lang = state.language
+    g = state.grievance
+    if g.financial_loss.occurred is True or n.money_mentioned:
+        return None
+    if n.website_mentioned and not n.link_mentioned and not _already_asked(state, FOLLOWUP_WEBSITE):
+        return ConversationDecision(
+            ConversationAction.ASK_FOLLOWUP,
+            FOLLOWUP_WEBSITE,
+            _t(FOLLOWUP_WEBSITE, lang),
+            "website mentioned; invite continuation",
+        )
+    if n.link_mentioned and n.link_clicked is None and not _already_asked(state, FOLLOWUP_LINK_CLICK):
+        return ConversationDecision(
+            ConversationAction.ASK_FOLLOWUP,
+            FOLLOWUP_LINK_CLICK,
+            _t(FOLLOWUP_LINK_CLICK, lang),
+            "link mentioned; confirm click",
+        )
+    if n.link_clicked and not n.money_mentioned and not _already_asked(state, FOLLOWUP_AFTER_CLICK):
+        return ConversationDecision(
+            ConversationAction.ASK_FOLLOWUP,
+            FOLLOWUP_AFTER_CLICK,
+            _t(FOLLOWUP_AFTER_CLICK, lang),
+            "click known; ask what happened next",
+        )
+    if n.website_mentioned and n.link_mentioned and not n.money_mentioned and not _already_asked(state, FOLLOWUP_AFTER_CLICK):
+        return ConversationDecision(
+            ConversationAction.ASK_FOLLOWUP,
+            FOLLOWUP_AFTER_CLICK,
+            _t(FOLLOWUP_AFTER_CLICK, lang),
+            "website+link; ask aftermath",
+        )
+    return None
+
+
+def select_slot(grievance: Grievance, asked: set[str], last_field: str | None, ask_counts: dict[str, int] | None = None) -> str | None:
+    counts = ask_counts or {}
+    candidates = []
+    for spec in SPECS:
+        if not _applies(spec, grievance):
+            continue
+        if _field_present(grievance, spec):
+            continue
+        n = counts.get(spec.key, 0)
+        if spec.optional and n >= 1:
+            continue
+        if (not spec.optional) and n >= 2:
+            continue
+        candidates.append(spec)
+    if not candidates:
+        return None
+    # Prefer clarifying the slot we just asked if it is still missing.
+    if last_field:
+        for spec in candidates:
+            if spec.key == last_field:
+                return spec.key
+    candidates.sort(key=lambda s: (1 if s.optional else 0, s.priority))
+    return candidates[0].key
+
+
+def plan_next(state: ConversationState) -> ConversationDecision:
+    g = state.grievance
+    lang = state.language
+    if is_grievance_complete(g):
+        return ConversationDecision(
+            ConversationAction.CONFIRM_INFORMATION,
+            "confirm",
+            "",
+            "required fields present",
+        )
+    follow = plan_discovery_followup(state)
+    if follow is not None:
+        return follow
+    field = select_slot(g, state.asked_questions, state.last_question_field, state.ask_counts)
+    if field is None:
+        return ConversationDecision(
+            ConversationAction.CONFIRM_INFORMATION,
+            "confirm",
+            "",
+            "no remaining askable slots",
+        )
+    return ConversationDecision(
+        ConversationAction.ASK_NEXT_QUESTION,
+        field,
+        _t(field, lang),
+        f"missing {field}; remaining={get_missing_required_fields(g)}",
+    )
