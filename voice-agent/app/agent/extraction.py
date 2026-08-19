@@ -472,6 +472,17 @@ def bind_last_question(text: str, last_field: str | None, patch: dict[str, Any])
             patch["transaction.utr_unknown"] = True
         elif is_affirmative(text) or any(w in lowered for w in ("sms", "message", "pass hai")):
             patch["transaction.utr_available"] = True
+        else:
+            is_correction = bool(re.search(r"(nahi|actually|galat|wrong|change|सही नहीं|गलत|शायद|amount|rakam|रक़म|रकम)", text, re.I))
+            if not is_correction:
+                cleaned = re.sub(r"\b(transaction\s*id|utr|txn|ref)\b", "", text, flags=re.I)
+                raw_id = re.sub(r"[^A-Za-z0-9]", "", cleaned).strip()
+                if len(raw_id) >= 6:
+                    patch["transaction.utr"] = raw_id
+                    patch["transaction.transaction_id"] = raw_id
+                    patch.pop("financial_loss.amount", None)
+                    patch.pop("financial_loss.approximate", None)
+                    patch.pop("financial_loss.currency", None)
     elif last_field == "transaction.method":
         m = parse_method(text)
         if m:
@@ -501,19 +512,23 @@ def bind_last_question(text: str, last_field: str | None, patch: dict[str, Any])
     return patch
 
 
-async def llm_extract(text: str, current: dict[str, Any], call_started_at: str) -> dict[str, Any]:
+async def llm_extract(text: str, current: dict[str, Any], call_started_at: str, recent_context: str = "") -> dict[str, Any]:
     if not get_settings().llm_configured:
         return {}
-    payload = {
+    payload: dict[str, Any] = {
         "transcript": text,
         "call_started_at": call_started_at,
         "current_known": current,
         "instruction": (
             "Extract only facts stated by the victim. Use null if unknown. "
             "Never invent UTR, amounts, names. Relative dates vs call_started_at. "
+            "If the victim references something from earlier conversation (e.g. 'same amount', "
+            "'wahi', 'jo bataya'), resolve using recent_context and current_known. "
             "Return JSON with dotted keys like financial_loss.amount."
         ),
     }
+    if recent_context:
+        payload["recent_context"] = recent_context
     data = await complete_json(EXTRACTION_SYSTEM, json.dumps(payload, ensure_ascii=False))
     if not isinstance(data, dict):
         return {}
@@ -525,12 +540,32 @@ async def extract_grievance_information(
     current_public: dict[str, Any],
     call_started_at: str,
     last_field: str | None = None,
+    recent_messages: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     heuristic = heuristic_extract(transcript, call_started_at)
     heuristic = bind_last_question(transcript, last_field, heuristic)
+    # If answering a non-amount slot, never overwrite a previously committed amount
+    # unless the user is explicitly correcting (nahi/actually/galat in text).
+    if last_field and last_field != "financial_loss.amount":
+        current_amt = current_public.get("financial_loss", {}).get("amount")
+        if current_amt is not None and "financial_loss.amount" in heuristic:
+            if heuristic["financial_loss.amount"] != current_amt:
+                correction_cues = re.search(r"(nahi|actually|galat|wrong|change|सही नहीं|गलत|शायद|darhsal)", transcript, re.I)
+                if not correction_cues:
+                    heuristic.pop("financial_loss.amount", None)
+                    heuristic.pop("financial_loss.approximate", None)
+                    heuristic.pop("financial_loss.currency", None)
+    # Build recent context string from last few messages for LLM reference resolution
+    recent_context = ""
+    if recent_messages:
+        lines = []
+        for m in recent_messages[-6:]:
+            role = "Customer" if m["role"] == "user" else "Agent"
+            lines.append(f"{role}: {m['content']}")
+        recent_context = "\n".join(lines)
     llm: dict[str, Any] = {}
     if not is_greeting(transcript) and len(transcript.strip()) > 24:
-        llm = await llm_extract(transcript, current_public, call_started_at)
+        llm = await llm_extract(transcript, current_public, call_started_at, recent_context=recent_context)
     merged = dict(heuristic)
     for k, v in llm.items():
         if v in (None, "", [], {}):

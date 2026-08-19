@@ -9,8 +9,9 @@ from app.agent.dialogue_policy import ConversationAction, ConversationDecision
 from app.agent.schema import Grievance
 from app.config import get_settings
 from app.conversation.session import ConversationState
-from app.llm.client import complete
-from app.llm.prompts import NLG_SYSTEM
+from app.llm.client import complete, complete_chat
+from app.llm.prompts import NLG_CONTEXTUAL_SYSTEM, NLG_SYSTEM
+from app.monitoring.logging import log_event
 
 
 def _fmt_amount(g: Grievance) -> str:
@@ -75,32 +76,46 @@ async def maybe_rephrase(spoken: str, decision: ConversationDecision, state: Con
     settings = get_settings()
     if not settings.llm_configured or not settings.nlg_use_llm:
         return spoken
-    payload = {
-        "language": state.language,
-        "action": decision.action.value,
-        "target_field": decision.target_field,
-        "must_ask": decision.template,
-        "draft": spoken,
-        "last_user": user_text[:400],
-        "known": {
-            "amount": state.grievance.financial_loss.amount,
-            "loss": state.grievance.financial_loss.occurred,
-            "method": state.grievance.transaction.method,
-            "bank": state.grievance.transaction.bank,
-            "category": state.grievance.incident.fraud_category.value,
-        },
-        "rules": [
-            "At most two short sentences.",
-            "First sentence may briefly acknowledge new facts; do not thank the victim.",
-            "Second sentence must ask only the target field.",
-            "Do not re-ask known amount/date/method/bank/loss.",
-            "Do not mention FIR, 1930 registration, freeze, or recovery.",
-        ],
+
+    # Build the full conversation context for the LLM
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": NLG_CONTEXTUAL_SYSTEM},
+    ]
+
+    # Include the full session conversation history (already has current user message)
+    messages.extend(state.messages)
+
+    # Append the task instruction as a final user message
+    grievance_summary = {
+        "name": state.grievance.victim.name,
+        "fraud_type": state.grievance.incident.fraud_category.value,
+        "amount": state.grievance.financial_loss.amount,
+        "method": state.grievance.transaction.method,
+        "bank": state.grievance.transaction.bank,
+        "date": state.grievance.incident.date,
+        "platform": state.grievance.transaction.payment_platform,
     }
-    rephrased = await complete(NLG_SYSTEM, json.dumps(payload, ensure_ascii=False), max_tokens=90)
+    # Remove None values
+    grievance_summary = {k: v for k, v in grievance_summary.items() if v is not None}
+
+    task = (
+        f"COLLECTED GRIEVANCE STATE: {json.dumps(grievance_summary, ensure_ascii=False)}\n\n"
+        f"TARGET FIELD TO ASK: {decision.target_field}\n"
+        f"DRAFT RESPONSE: {spoken}\n\n"
+        f"Generate a natural spoken response (1-2 short sentences). "
+        f"Acknowledge the customer's last message briefly if appropriate, "
+        f"then ask for the target field. Use the conversation history for natural continuity. "
+        f"Language: {'Hindi/Hinglish' if state.language == 'hi' else 'English'}. "
+        f"Return ONLY the spoken text, nothing else."
+    )
+    messages.append({"role": "user", "content": task})
+
+    log_event("NLG", "context_sent", msg_count=len(messages), turn=state.turn_index)
+
+    rephrased = await complete_chat(messages, max_tokens=120)
     if not rephrased:
         return spoken
     line = rephrased.split("\n")[0].strip().strip('"')
-    if len(line) < 8 or len(line) > 280:
+    if len(line) < 8 or len(line) > 300:
         return spoken
     return line

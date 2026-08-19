@@ -202,7 +202,8 @@ class GrievanceAgent:
         cues = extract_narrative(text)
         _merge_narrative(state, cues)
         patch = await extract_grievance_information(
-            text, state.grievance.dump_public(), state.grievance.call_started_at, last_field=last_field
+            text, state.grievance.dump_public(), state.grievance.call_started_at,
+            last_field=last_field, recent_messages=state.messages[-8:],
         )
         debug["tools"].append("extract")
         debug["patch"] = patch
