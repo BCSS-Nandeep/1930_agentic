@@ -17,3 +17,9 @@ edge-tts==7.0.2
 # pipecat-ai[websocket,silero]
 # pydub
 # torch
+# transformers
+# soundfile
+# huggingface_hub
+# For IndicF5: pip install torch transformers soundfile huggingface_hub
+#   then: python scripts/download_models.py --indicf5
+#   and set TTS_PROVIDER=indicf5

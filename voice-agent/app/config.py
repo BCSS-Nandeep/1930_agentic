@@ -49,7 +49,16 @@ class Settings(BaseSettings):
     tts_fallback: str = "espeak"
     tts_device: str = "cpu"
     tts_voice: str = "hi-IN-SwaraNeural"
+    # IndicF5 (open-source Indian TTS). Empty path → load from Hugging Face repo id.
     indicf5_model_path: str = ""
+    indicf5_repo_id: str = "ai4bharat/IndicF5"
+    indicf5_ref_audio: str = ""
+    indicf5_ref_text: str = (
+        "ਭਹੰਪੀ ਵਿੱਚ ਸਮਾਰਕਾਂ ਦੇ ਭਵਨ ਨਿਰਮਾਣ ਕਲਾ ਦੇ ਵੇਰਵੇ ਗੁੰਝਲਦਾਰ ਅਤੇ ਹੈਰਾਨ ਕਰਨ ਵਾਲੇ ਹਨ, "
+        "ਜੋ ਮੈਨੂੰ ਖੁਸ਼ ਕਰਦੇ ਹਨ।"
+    )
+    indicf5_ref_prompt_file: str = "prompts/PAN_F_HAPPY_00001.wav"
+    indicf5_sample_rate: int = 24000
 
     telephony_sample_rate: int = 8000
     internal_sample_rate: int = 16000
