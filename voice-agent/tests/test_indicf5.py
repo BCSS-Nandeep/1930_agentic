@@ -33,21 +33,30 @@ async def test_indicf5_synthesize_mocked(tmp_path: Path):
     ref.write_bytes(b"RIFF" + b"\x00" * 100)
 
     fake_audio = np.zeros(4800, dtype=np.float32)
-    model = MagicMock(return_value=fake_audio)
 
     provider = IndicF5Provider()
     provider._ready = True
-    provider._model = model
+    provider._ema_model = MagicMock()
+    provider._vocoder = MagicMock()
     provider._ref_audio = str(ref)
     provider._ref_text = "test prompt"
     provider._sample_rate = 24000
+    provider._device = "cpu"
+    provider._nfe_step = 16
+    provider._cfg_strength = 2.0
+    provider._speed = 1.0
 
-    pcm = await provider.synthesize("Namaste. Main madad karunga.")
+    with patch(
+        "f5_tts.infer.utils_infer.preprocess_ref_audio_text",
+        return_value=("ref.wav", "test"),
+    ), patch(
+        "f5_tts.infer.utils_infer.infer_process",
+        return_value=(fake_audio, 24000, None),
+    ) as infer:
+        pcm = await provider.synthesize("Namaste. Main madad karunga.")
     assert len(pcm) > 0
-    model.assert_called_once()
-    args, kwargs = model.call_args
-    assert "Namaste" in args[0] or "madad" in args[0].lower()
-    assert kwargs["ref_audio_path"] == str(ref)
+    infer.assert_called_once()
+    assert "Namaste" in infer.call_args.args[2] or "madad" in infer.call_args.args[2].lower()
 
 
 def test_indicf5_load_requires_torch():

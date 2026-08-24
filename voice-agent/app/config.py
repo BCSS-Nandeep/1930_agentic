@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     )
     indicf5_ref_prompt_file: str = "prompts/PAN_F_HAPPY_00001.wav"
     indicf5_sample_rate: int = 24000
+    # GPU quality knobs for F5 infer_process (higher NFE = clearer, slower).
+    indicf5_nfe_step: int = 48
+    indicf5_cfg_strength: float = 2.0
+    indicf5_speed: float = 0.95
 
     telephony_sample_rate: int = 8000
     internal_sample_rate: int = 16000
