@@ -1,4 +1,4 @@
-"""Next-best question / follow-up. Field identity is the semantic question id."""
+"""Next-best question / follow-up. ConversationPhase is authoritative; LLM never chooses."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ from app.agent.question_engine import (
     get_missing_required_fields,
     is_grievance_complete,
 )
-from app.agent.schema import FraudType, Grievance
+from app.agent.schema import Grievance
+from app.agent.state import ConversationPhase
+from app.agent.workflow import action_allowed, apply_next_phase, infer_phase, sync_phase
 from app.conversation.session import ConversationState
 
 
@@ -83,6 +85,7 @@ def plan_discovery_followup(state: ConversationState) -> ConversationDecision | 
             FOLLOWUP_WEBSITE,
             _t(FOLLOWUP_WEBSITE, lang),
             "website mentioned; invite continuation",
+            next_phase=ConversationPhase.DISCOVERY,
         )
     if n.link_mentioned and n.link_clicked is None and not _already_asked(state, FOLLOWUP_LINK_CLICK):
         return ConversationDecision(
@@ -90,6 +93,7 @@ def plan_discovery_followup(state: ConversationState) -> ConversationDecision | 
             FOLLOWUP_LINK_CLICK,
             _t(FOLLOWUP_LINK_CLICK, lang),
             "link mentioned; confirm click",
+            next_phase=ConversationPhase.DISCOVERY,
         )
     if n.link_clicked and not n.money_mentioned and not _already_asked(state, FOLLOWUP_AFTER_CLICK):
         return ConversationDecision(
@@ -97,6 +101,7 @@ def plan_discovery_followup(state: ConversationState) -> ConversationDecision | 
             FOLLOWUP_AFTER_CLICK,
             _t(FOLLOWUP_AFTER_CLICK, lang),
             "click known; ask what happened next",
+            next_phase=ConversationPhase.DISCOVERY,
         )
     if n.website_mentioned and n.link_mentioned and not n.money_mentioned and not _already_asked(state, FOLLOWUP_AFTER_CLICK):
         return ConversationDecision(
@@ -104,11 +109,17 @@ def plan_discovery_followup(state: ConversationState) -> ConversationDecision | 
             FOLLOWUP_AFTER_CLICK,
             _t(FOLLOWUP_AFTER_CLICK, lang),
             "website+link; ask aftermath",
+            next_phase=ConversationPhase.DISCOVERY,
         )
     return None
 
 
-def select_slot(grievance: Grievance, asked: set[str], last_field: str | None, ask_counts: dict[str, int] | None = None) -> str | None:
+def select_slot(
+    grievance: Grievance,
+    asked: set[str],
+    last_field: str | None,
+    ask_counts: dict[str, int] | None = None,
+) -> str | None:
     counts = ask_counts or {}
     candidates = []
     for spec in SPECS:
@@ -124,7 +135,6 @@ def select_slot(grievance: Grievance, asked: set[str], last_field: str | None, a
         candidates.append(spec)
     if not candidates:
         return None
-    # Prefer clarifying the slot we just asked if it is still missing.
     if last_field:
         for spec in candidates:
             if spec.key == last_field:
@@ -133,30 +143,119 @@ def select_slot(grievance: Grievance, asked: set[str], last_field: str | None, a
     return candidates[0].key
 
 
-def plan_next(state: ConversationState) -> ConversationDecision:
-    g = state.grievance
-    lang = state.language
-    if is_grievance_complete(g):
+def _phase_for_field(field: str | None, state: ConversationState) -> ConversationPhase:
+    if field in {FOLLOWUP_WEBSITE, FOLLOWUP_LINK_CLICK, FOLLOWUP_AFTER_CLICK}:
+        return ConversationPhase.DISCOVERY
+    if field == "incident.fraud_category":
+        return ConversationPhase.CLASSIFICATION
+    if field and field.startswith(("transaction.", "financial_loss.", "suspect.", "victim.")):
+        return ConversationPhase.DETAIL_COLLECTION
+    if field == "incident.description" and not state.narrative.money_mentioned:
+        return ConversationPhase.DISCOVERY
+    return infer_phase(state)
+
+
+def _guard_decision(state: ConversationState, decision: ConversationDecision) -> ConversationDecision:
+    """Reject actions illegal for the current phase; fall back safely."""
+    phase = state.phase
+    # Allow confirm/complete when planner is explicitly transitioning there.
+    if (
+        decision.action == ConversationAction.CONFIRM_INFORMATION
+        and decision.next_phase == ConversationPhase.CONFIRMATION
+    ):
+        return decision
+    if decision.action == ConversationAction.COMPLETE and decision.next_phase == ConversationPhase.COMPLETION:
+        return decision
+    if action_allowed(phase, decision.action):
+        return decision
+    if phase == ConversationPhase.CONFIRMATION:
         return ConversationDecision(
             ConversationAction.CONFIRM_INFORMATION,
             "confirm",
             "",
-            "required fields present",
+            f"coerced: {decision.action.value} not allowed in {phase.value}",
+            next_phase=ConversationPhase.CONFIRMATION,
         )
-    follow = plan_discovery_followup(state)
-    if follow is not None:
-        return follow
+    if phase == ConversationPhase.COMPLETION:
+        return ConversationDecision(
+            ConversationAction.COMPLETE,
+            None,
+            "",
+            "already complete",
+            next_phase=ConversationPhase.COMPLETION,
+        )
+    field = select_slot(state.grievance, state.asked_questions, state.last_question_field, state.ask_counts)
+    if field:
+        return ConversationDecision(
+            ConversationAction.ASK_NEXT_QUESTION,
+            field,
+            _t(field, state.language),
+            f"coerced ask after illegal {decision.action.value} in {phase.value}",
+            next_phase=_phase_for_field(field, state),
+        )
+    return ConversationDecision(
+        ConversationAction.CONFIRM_INFORMATION,
+        "confirm",
+        "",
+        "coerced confirm; no askable slots",
+        next_phase=ConversationPhase.CONFIRMATION,
+    )
+
+
+def plan_next(state: ConversationState) -> ConversationDecision:
+    """Authoritative planner: sync phase → decide action → attach next_phase."""
+    sync_phase(state)
+    g = state.grievance
+    lang = state.language
+
+    if state.phase == ConversationPhase.COMPLETION:
+        return ConversationDecision(
+            ConversationAction.COMPLETE,
+            None,
+            "",
+            "phase=completion",
+            next_phase=ConversationPhase.COMPLETION,
+        )
+
+    if state.phase == ConversationPhase.CONFIRMATION or is_grievance_complete(g):
+        decision = ConversationDecision(
+            ConversationAction.CONFIRM_INFORMATION,
+            "confirm",
+            "",
+            "required fields present or phase=confirmation",
+            next_phase=ConversationPhase.CONFIRMATION,
+        )
+        return _guard_decision(state, decision)
+
+    if state.phase == ConversationPhase.DISCOVERY:
+        follow = plan_discovery_followup(state)
+        if follow is not None:
+            return _guard_decision(state, follow)
+
     field = select_slot(g, state.asked_questions, state.last_question_field, state.ask_counts)
     if field is None:
-        return ConversationDecision(
+        decision = ConversationDecision(
             ConversationAction.CONFIRM_INFORMATION,
             "confirm",
             "",
             "no remaining askable slots",
+            next_phase=ConversationPhase.CONFIRMATION,
         )
-    return ConversationDecision(
+        return _guard_decision(state, decision)
+
+    next_phase = _phase_for_field(field, state)
+    if state.phase == ConversationPhase.CLASSIFICATION and field != "incident.fraud_category":
+        next_phase = ConversationPhase.DETAIL_COLLECTION
+
+    decision = ConversationDecision(
         ConversationAction.ASK_NEXT_QUESTION,
         field,
         _t(field, lang),
-        f"missing {field}; remaining={get_missing_required_fields(g)}",
+        f"missing {field}; remaining={get_missing_required_fields(g)}; phase={state.phase.value}",
+        next_phase=next_phase,
     )
+    return _guard_decision(state, decision)
+
+
+def commit_planner_phase(state: ConversationState, decision: ConversationDecision) -> None:
+    apply_next_phase(state, decision.next_phase)

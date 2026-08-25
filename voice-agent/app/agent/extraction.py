@@ -532,7 +532,9 @@ async def llm_extract(text: str, current: dict[str, Any], call_started_at: str, 
     data = await complete_json(EXTRACTION_SYSTEM, json.dumps(payload, ensure_ascii=False))
     if not isinstance(data, dict):
         return {}
-    return {k: v for k, v in data.items() if v is not None and v != ""}
+    from app.agent.llm_schema import validate_llm_extraction
+
+    return validate_llm_extraction(data)
 
 
 async def extract_grievance_information(

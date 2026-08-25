@@ -8,6 +8,7 @@ from typing import Any
 
 
 class ConversationPhase(str, Enum):
+    OPENER = "opener"
     DISCOVERY = "discovery"
     CLASSIFICATION = "classification"
     DETAIL_COLLECTION = "detail_collection"

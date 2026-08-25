@@ -16,9 +16,10 @@ class Settings(BaseSettings):
     )
 
     app_env: str = "development"
-    debug: bool = True
+    # Safe defaults: opt in explicitly for local debugging.
+    debug: bool = False
     log_level: str = "INFO"
-    debug_transcripts: bool = True
+    debug_transcripts: bool = False
 
     host: str = "0.0.0.0"
     port: int = 8000
@@ -44,6 +45,22 @@ class Settings(BaseSettings):
     llm_api_key: str = "not-needed"
     llm_timeout_seconds: float = 45.0
     nlg_use_llm: bool = False
+
+    cors_origins: str = "*"
+    chat_api_token: str = ""
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.lower().strip() == "production"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        raw = (self.cors_origins or "").strip()
+        if not raw or raw == "*":
+            if self.is_production:
+                return []
+            return ["*"]
+        return [o.strip() for o in raw.split(",") if o.strip()]
 
     tts_provider: str = "edge"
     tts_fallback: str = "espeak"

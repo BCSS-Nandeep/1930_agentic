@@ -31,13 +31,17 @@ class ConversationState:
     start_time: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     end_time: str | None = None
     disconnect_reason: str = ""
-    phase: ConversationPhase = ConversationPhase.DISCOVERY
+    phase: ConversationPhase = ConversationPhase.OPENER
     narrative: NarrativeCues = field(default_factory=NarrativeCues)
     facts: FactMemory = field(default_factory=FactMemory)
     last_agent_questions: list[str] = field(default_factory=list)
     ask_counts: dict[str, int] = field(default_factory=dict)
     turn_index: int = 0
     last_debug: str = ""
+    conversation_summary: str = ""
+    interruption_generation: int = 0
+    last_agent_reply: str = ""
+    agent_speaking: bool = False
 
     def __post_init__(self) -> None:
         self.grievance.call_id = self.call_id
@@ -90,6 +94,8 @@ class SessionStore:
             "facts": st.facts.dump(),
             "grievance": st.grievance.dump_public(),
             "turns": len(st.messages),
+            "summary": st.conversation_summary,
+            "interruption_generation": st.interruption_generation,
         }
 
 

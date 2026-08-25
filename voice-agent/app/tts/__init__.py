@@ -38,12 +38,15 @@ def reset_tts() -> None:
 
 
 async def synthesize(text: str) -> bytes:
+    from app.agent.response_formatter import format_agent_reply_for_tts
+
+    spoken = format_agent_reply_for_tts(text)
     try:
-        return await get_tts().synthesize(text)
+        return await get_tts().synthesize(spoken)
     except Exception as exc:
         log_event("TTS", "primary_failed", error=str(exc)[:200])
         fallback = _make_fallback(get_settings().tts_fallback)
-        return await fallback.synthesize(text)
+        return await fallback.synthesize(spoken)
 
 
 def _make_fallback(name: str | None) -> TTSProvider:

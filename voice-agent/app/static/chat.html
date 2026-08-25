@@ -106,8 +106,8 @@
   </header>
   <div id="https-banner">
     Microphone HTTP par kaam nahi karta.
-    Voice ke liye yeh URL kholen:
-    <a id="https-link" href="https://172.16.218.135:8443/">https://172.16.218.135:8443/</a>
+    Voice ke liye yahi server HTTPS par kholen:
+    <a id="https-link" href="#">https://…</a>
     → Advanced → Proceed → Allow microphone → Mic.
   </div>
   <main>
@@ -127,12 +127,58 @@
     const sendBtn = document.getElementById("send");
     const statusEl = document.getElementById("status");
     const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    // Chrome finalizes hi-IN phrases on short mid-sentence pauses when continuous=false.
+    // Wait this long after the last transcript update before sending to the agent.
+    const END_SILENCE_MS = 2000;
     let sessionId = null;
     let busy = false;
     let listening = false;
     let rec = null;
+    let wantListen = false;
+    let finalParts = [];
+    let interimText = "";
+    let endTimer = null;
 
     function setStatus(t) { statusEl.textContent = t || ""; }
+
+    function clearEndTimer() {
+      if (endTimer) {
+        clearTimeout(endTimer);
+        endTimer = null;
+      }
+    }
+
+    function liveTranscript() {
+      const finals = finalParts.join(" ").replace(/\s+/g, " ").trim();
+      const interim = (interimText || "").trim();
+      if (finals && interim) return (finals + " " + interim).trim();
+      return finals || interim;
+    }
+
+    function scheduleEndOfSpeech() {
+      clearEndTimer();
+      endTimer = setTimeout(() => {
+        endTimer = null;
+        const spoken = liveTranscript();
+        if (!spoken || !wantListen) return;
+        finishUtterance(spoken);
+      }, END_SILENCE_MS);
+    }
+
+    function finishUtterance(spoken) {
+      clearEndTimer();
+      wantListen = false;
+      listening = false;
+      finalParts = [];
+      interimText = "";
+      micBtn.classList.remove("listening");
+      micBtn.textContent = "Mic";
+      setStatus("");
+      try { rec && rec.stop(); } catch (_) {}
+      add("You", spoken);
+      input.value = "";
+      send(spoken, true);
+    }
 
     function add(who, text, extra) {
       const d = document.createElement("div");
@@ -174,19 +220,33 @@
       sendBtn.disabled = true;
       micBtn.disabled = true;
       try {
+        const headers = { "Content-Type": "application/json" };
+        if (window.__CHAT_TOKEN__) {
+          headers["Authorization"] = "Bearer " + window.__CHAT_TOKEN__;
+        }
         const r = await fetch("/api/dev/chat", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ session_id: sessionId, text }),
+          headers,
+          body: JSON.stringify({
+            session_id: sessionId,
+            text,
+            interrupt: fromVoice === true,
+          }),
         });
         if (!r.ok) {
           const err = await r.json().catch(() => ({ detail: r.statusText }));
           add("Agent", "Error: " + (err.detail || r.status));
+          if (r.status === 401 || r.status === 503) {
+            add("Agent", "Chat auth failed. Server CHAT_API_TOKEN / APP_ENV check required.");
+          }
           if (r.status === 404) sessionId = null;
           return;
         }
         const data = await r.json();
         sessionId = data.session_id;
+        if (data.interruption_generation != null) {
+          window.__interruptGen = data.interruption_generation;
+        }
         add("Agent", data.reply);
         speak(data.reply);
         if (data.grievance) {
@@ -205,15 +265,29 @@
       }
     }
 
-    function stopListen() {
+    function stopListen(sendIfAny) {
+      clearEndTimer();
+      const spoken = liveTranscript();
+      wantListen = false;
       listening = false;
+      finalParts = [];
+      interimText = "";
       micBtn.classList.remove("listening");
       micBtn.textContent = "Mic";
       setStatus("");
       try { rec && rec.stop(); } catch (_) {}
+      if (sendIfAny && spoken) {
+        add("You", spoken);
+        input.value = "";
+        send(spoken, true);
+      }
     }
 
-    const voiceUrl = "https://172.16.218.135:8443/";
+    // Same host/port only — never redirect to a different machine.
+    const voiceUrl = "https://" + window.location.host + "/";
+    const httpsLink = document.getElementById("https-link");
+    httpsLink.href = voiceUrl;
+    httpsLink.textContent = voiceUrl;
     if (!window.isSecureContext) {
       document.getElementById("https-banner").style.display = "block";
     }
@@ -228,48 +302,68 @@
         window.location.href = voiceUrl;
         return;
       }
+      // Stop agent TTS so it does not barge into the next capture.
+      try { speechSynthesis.cancel(); } catch (_) {}
+      clearEndTimer();
+      finalParts = [];
+      interimText = "";
+      wantListen = true;
       rec = new Rec();
       rec.lang = "hi-IN";
       rec.interimResults = true;
-      rec.continuous = false;
+      // continuous=true keeps listening across mid-sentence pauses (hi-IN often finalizes early).
+      rec.continuous = true;
       rec.onstart = () => {
         listening = true;
         micBtn.classList.add("listening");
         micBtn.textContent = "Stop";
-        setStatus("Sun raha hoon… boliye.");
+        setStatus("Sun raha hoon… boliye (rukne ke ~2s baad bhejega).");
       };
       rec.onerror = (ev) => {
-        stopListen();
+        if (ev.error === "aborted" || ev.error === "no-speech") return;
+        wantListen = false;
+        clearEndTimer();
+        listening = false;
+        micBtn.classList.remove("listening");
+        micBtn.textContent = "Mic";
+        setStatus("");
         if (ev.error === "not-allowed") {
           add("Agent", "Microphone permission blocked. Browser address bar mein mic allow karein.");
-        } else if (ev.error !== "aborted" && ev.error !== "no-speech") {
+        } else {
           add("Agent", "Mic error: " + ev.error);
         }
       };
-      rec.onend = () => stopListen();
+      rec.onend = () => {
+        // Chrome often ends the session even with continuous=true; restart while still listening.
+        if (wantListen && !busy) {
+          try { rec.start(); } catch (_) {}
+          return;
+        }
+        listening = false;
+        micBtn.classList.remove("listening");
+        micBtn.textContent = "Mic";
+      };
       rec.onresult = (ev) => {
-        let finalText = "";
-        let interim = "";
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
           const t = ev.results[i][0].transcript;
-          if (ev.results[i].isFinal) finalText += t;
-          else interim += t;
+          if (ev.results[i].isFinal) {
+            finalParts.push(t.trim());
+            interimText = "";
+          } else {
+            interimText = t;
+          }
         }
-        if (interim) setStatus(interim);
-        const spoken = (finalText || interim).trim();
-        if (ev.results[ev.results.length - 1].isFinal && spoken) {
-          stopListen();
-          add("You", spoken);
-          input.value = "";
-          send(spoken, true);
-        }
+        const live = liveTranscript();
+        if (live) setStatus(live);
+        // Do NOT send on first isFinal — wait for end-of-speech silence.
+        if (live) scheduleEndOfSpeech();
       };
       rec.start();
     }
 
     micBtn.addEventListener("click", () => {
       if (busy) return;
-      if (listening) stopListen();
+      if (wantListen || listening) stopListen(true);
       else startListen();
     });
 

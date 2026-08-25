@@ -57,6 +57,10 @@ def acknowledge_from(state: ConversationState, patch: dict) -> str:
 
 
 def compose_response(decision: ConversationDecision, state: ConversationState, patch: dict) -> str:
+    if decision.action == ConversationAction.REPEAT_LAST:
+        return (decision.template or state.last_agent_reply or "").strip()
+    if decision.action == ConversationAction.ANSWER_FACT:
+        return (decision.template or "").strip()
     ack = decision.acknowledge or acknowledge_from(state, patch)
     q = (decision.template or "").strip()
     if decision.action == ConversationAction.CONFIRM_INFORMATION:
@@ -66,7 +70,6 @@ def compose_response(decision: ConversationDecision, state: ConversationState, p
     if ack and any(q.lower().startswith(p) for p in ("theek", "ji", "samajh", "okay")):
         ack = ""
     parts = [p for p in (ack, q) if p]
-    # Avoid "Ji. Ji" / repeating the same clause.
     text = " ".join(parts).strip()
     text = re.sub(r"\s+", " ", text)
     return text
@@ -77,15 +80,15 @@ async def maybe_rephrase(spoken: str, decision: ConversationDecision, state: Con
     if not settings.llm_configured or not settings.nlg_use_llm:
         return spoken
 
-    # Build the full conversation context for the LLM
+    from app.agent.context_builder import build_context
+
+    ctx = build_context(state, user_text)
     messages: list[dict[str, str]] = [
         {"role": "system", "content": NLG_CONTEXTUAL_SYSTEM},
     ]
+    # Compact context only — never dump entire session history.
+    messages.extend(ctx.for_nlg())
 
-    # Include the full session conversation history (already has current user message)
-    messages.extend(state.messages)
-
-    # Append the task instruction as a final user message
     grievance_summary = {
         "name": state.grievance.victim.name,
         "fraud_type": state.grievance.incident.fraud_category.value,
@@ -94,8 +97,8 @@ async def maybe_rephrase(spoken: str, decision: ConversationDecision, state: Con
         "bank": state.grievance.transaction.bank,
         "date": state.grievance.incident.date,
         "platform": state.grievance.transaction.payment_platform,
+        "phase": state.phase.value,
     }
-    # Remove None values
     grievance_summary = {k: v for k, v in grievance_summary.items() if v is not None}
 
     task = (
@@ -104,7 +107,7 @@ async def maybe_rephrase(spoken: str, decision: ConversationDecision, state: Con
         f"DRAFT RESPONSE: {spoken}\n\n"
         f"Generate a natural spoken response (1-2 short sentences). "
         f"Acknowledge the customer's last message briefly if appropriate, "
-        f"then ask for the target field. Use the conversation history for natural continuity. "
+        f"then ask for the target field. Use recent turns for continuity. "
         f"Language: {'Hindi/Hinglish' if state.language == 'hi' else 'English'}. "
         f"Return ONLY the spoken text, nothing else."
     )

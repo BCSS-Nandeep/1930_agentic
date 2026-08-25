@@ -16,11 +16,26 @@ def setup_logging() -> None:
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 
+_SENSITIVE_TEXT_KEYS = ("text", "transcript", "content", "reply", "user_text")
+
+
 def log_event(component: str, event: str, **fields: Any) -> None:
-    payload = {"ts": datetime.now(timezone.utc).isoformat(), "event": event, **fields}
-    if not get_settings().debug_transcripts:
-        if "text" in payload:
-            payload["text"] = mask_secrets(str(payload["text"]))[:80]
-        if "transcript" in payload:
-            payload["transcript"] = "[redacted]"
+    """Structured log helper. Always masks OTP/PIN/CVV/card patterns in text fields.
+
+    When ``debug_transcripts`` is False (default), transcript bodies are truncated
+    or replaced so PII is not dumped into logs by accident.
+    """
+    settings = get_settings()
+    payload: dict[str, Any] = {"ts": datetime.now(timezone.utc).isoformat(), "event": event, **fields}
+    for key in _SENSITIVE_TEXT_KEYS:
+        if key not in payload or payload[key] is None:
+            continue
+        raw = str(payload[key])
+        masked = mask_secrets(raw)
+        if settings.debug_transcripts:
+            payload[key] = masked
+        elif key == "transcript":
+            payload[key] = "[redacted]"
+        else:
+            payload[key] = masked[:80]
     log.info("[%s] %s %s", component, event, json.dumps(payload, ensure_ascii=False, default=str))

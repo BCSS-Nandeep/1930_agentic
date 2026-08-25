@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import audioop
 import json
+import time
 from fastapi import WebSocket, WebSocketDisconnect
 
 from app.agent.agent import agent
@@ -133,6 +134,8 @@ async def run_media_session(ws: WebSocket, state: ConversationState) -> None:
                     log_event("VAD", "caller_interrupted", call_id=str(state.call_id))
                     cancel.set()
                     tts_task.cancel()
+                    state.interruption_generation += 1
+                    state.agent_speaking = False
                     await ws.send_text(clear_audio(stream_sid))
                 if not speaking:
                     log_event("VAD", "speech_started", call_id=str(state.call_id))
@@ -155,7 +158,7 @@ async def run_media_session(ws: WebSocket, state: ConversationState) -> None:
                 t_turn = time.perf_counter()
                 result = await agent.turn(state, transcript)
                 metrics.observe_turn((time.perf_counter() - t_turn) * 1000 + stt_ms)
-                await play(result.reply)
+                await play(result.reply_tts or result.reply)
                 if result.done:
                     metrics.calls_completed += 1
                     await asyncio.sleep(0.4)

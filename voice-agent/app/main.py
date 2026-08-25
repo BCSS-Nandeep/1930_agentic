@@ -6,7 +6,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 
 load_dotenv(Path(__file__).resolve().parents[1].parent / ".env")
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -37,13 +37,15 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Uttarakhand Cyber-Fraud Grievance Voice Agent",
-    version="0.3.0",
+    version="0.4.0",
     description="POC intake agent. Not the official 1930 / NCRP service.",
     lifespan=lifespan,
 )
+_settings = get_settings()
+_cors = _settings.cors_origin_list
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors if _cors else ["https://103.211.36.242:3004"],
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
@@ -56,8 +58,15 @@ app.include_router(twilio_router)
 
 @app.get("/")
 async def root():
-    return FileResponse(STATIC_DIR / "chat.html")
-
+    html = (STATIC_DIR / "chat.html").read_text(encoding="utf-8")
+    token = (get_settings().chat_api_token or "").strip()
+    # Inject token for same-origin browser UI only (API still requires Authorization).
+    inject = f'<script>window.__CHAT_TOKEN__={token!r};</script>'
+    if "</head>" in html:
+        html = html.replace("</head>", inject + "\n</head>", 1)
+    else:
+        html = inject + html
+    return HTMLResponse(html)
 
 @app.get("/api")
 async def api_info():
