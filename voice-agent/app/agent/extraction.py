@@ -108,8 +108,11 @@ NO_LOSS_RE = re.compile(
 )
 LOSS_RE = re.compile(
     r"(chale gaye|chal gaye|paise gaye|paisa gaya|nikal gaye|debit ho|unauthorized|"
-    r"cut ho gaye|transfer ho gaye|loss hua|fraud ho gaya|पैसे चले|पैसे गए|पैसे निकल|"
-    r"रकम गई|रकम गयी|पैसा गया|पैसा गया|गायब हुआ|गायब हो|कट गए|कट गया)",
+    r"cut ho gaye|cut ho gaya|cut hua|kat hua|kat gaye|kat gaya|"
+    r"transfer ho gaye|loss hua|fraud ho gaya|पैसे चले|पैसे गए|पैसे निकल|"
+    r"रकम गई|रकम गयी|रकम कट|पैसा गया|पैसा गयी|पैसा गई|पैसे कट|पैसा कट|"
+    r"गायब हुआ|गायब हो|कट गए|कट गया|कट गया|कट हुआ|कट हुई|कट हुए|कटे|"
+    r"चला गया|चला गई|चल गई|चल गया|निकल गया|निकल गई|निकल गए)",
     re.I,
 )
 
@@ -566,8 +569,15 @@ async def extract_grievance_information(
             lines.append(f"{role}: {m['content']}")
         recent_context = "\n".join(lines)
     llm: dict[str, Any] = {}
-    if not is_greeting(transcript) and len(transcript.strip()) > 24:
-        llm = await llm_extract(transcript, current_public, call_started_at, recent_context=recent_context)
+    if not is_greeting(transcript):
+        text_len = len(transcript.strip())
+        long_enough = text_len > 24
+        # Short Devanagari/Hinglish slot answers often fail the >24 gate (e.g. 23-char loss phrase).
+        slot_needs_help = bool(last_field) and text_len > 4 and last_field not in heuristic
+        if last_field == "financial_loss.occurred" and "financial_loss.occurred" not in heuristic and text_len > 4:
+            slot_needs_help = True
+        if long_enough or slot_needs_help:
+            llm = await llm_extract(transcript, current_public, call_started_at, recent_context=recent_context)
     merged = dict(heuristic)
     for k, v in llm.items():
         if v in (None, "", [], {}):
