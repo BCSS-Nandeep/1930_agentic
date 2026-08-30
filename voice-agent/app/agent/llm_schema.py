@@ -15,6 +15,8 @@ ALLOWED_EXTRACTION_KEYS = frozenset(
         "incident.affected_person",
         "financial_loss.occurred",
         "financial_loss.amount",
+        "financial_loss.amount_per_transaction",
+        "financial_loss.transaction_count",
         "financial_loss.amount_min",
         "financial_loss.amount_max",
         "financial_loss.approximate",
@@ -103,12 +105,20 @@ def validate_llm_extraction(data: Any) -> dict[str, Any]:
             elif str(value).lower() in {"false", "no", "nahi"}:
                 out[key] = False
             continue
-        if key in {"financial_loss.amount", "financial_loss.amount_min", "financial_loss.amount_max"}:
+        if key in {"financial_loss.amount", "financial_loss.amount_min", "financial_loss.amount_max", "financial_loss.amount_per_transaction"}:
             try:
                 num = float(value)
                 if num < 0 or num > 1e9:
                     continue
                 out[key] = int(num) if num == int(num) else num
+            except (TypeError, ValueError):
+                continue
+            continue
+        if key == "financial_loss.transaction_count":
+            try:
+                n = int(value)
+                if 1 <= n <= 20:
+                    out[key] = n
             except (TypeError, ValueError):
                 continue
             continue

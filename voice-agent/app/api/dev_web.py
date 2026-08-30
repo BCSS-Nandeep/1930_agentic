@@ -30,6 +30,9 @@ class ChatOut(BaseModel):
     reply_tts: str | None = None
     phase: str | None = None
     interruption_generation: int | None = None
+    trace_id: str | None = None
+    latency: dict | None = None
+    ticket_id: str | None = None
 
 
 def _check_chat_auth(authorization: str | None) -> None:
@@ -70,6 +73,9 @@ def _payload(state, result) -> ChatOut:
         reply_tts=result.reply_tts or result.reply,
         phase=state.phase.value,
         interruption_generation=result.interruption_generation,
+        trace_id=result.debug.get("trace_id"),
+        latency=result.debug.get("latency") if settings.trace_logging_enabled else None,
+        ticket_id=state.grievance.ticket_id if result.done else None,
     )
 
 

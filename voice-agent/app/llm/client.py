@@ -1,4 +1,8 @@
-"""LLM client adapters for OpenAI-compatible endpoints and Ollama."""
+"""LLM client adapters for OpenAI-compatible endpoints and Ollama.
+
+Model name and base URL come only from Settings (OLLAMA_* / LLM_*).
+Never hardcode qwen3:14b in call sites.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +16,18 @@ import httpx
 from app.config import get_settings
 from app.monitoring.logging import log_event
 from app.monitoring.metrics import metrics
+
+_THINK_RE = re.compile(r"<think>[\s\S]*?</think>", re.I)
+_THINK_UNCLOSED_RE = re.compile(r"<think>[\s\S]*$", re.I)
+
+
+def strip_model_noise(text: str | None) -> str:
+    """Remove Qwen3-style thinking blocks and trim."""
+    if not text:
+        return ""
+    out = _THINK_RE.sub("", text)
+    out = _THINK_UNCLOSED_RE.sub("", out)
+    return out.strip()
 
 
 class LLMProvider(ABC):
@@ -29,23 +45,35 @@ class OpenAILLMProvider(LLMProvider):
             from openai import AsyncOpenAI
         except ImportError:
             return None
-        client = AsyncOpenAI(base_url=s.openai_compat_base_url, api_key=s.llm_api_key or "not-needed", timeout=s.llm_timeout_seconds)
+        client = AsyncOpenAI(
+            base_url=s.openai_compat_base_url,
+            api_key=s.llm_api_key or "not-needed",
+            timeout=s.llm_timeout_seconds,
+        )
         import time
 
         t0 = time.perf_counter()
         try:
             r = await client.chat.completions.create(
-                model=s.llm_model,
+                model=s.resolved_llm_model,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
                 temperature=0.2,
                 max_tokens=max_tokens,
             )
-            text = (r.choices[0].message.content or "").strip()
-            metrics.observe_llm((time.perf_counter() - t0) * 1000)
-            log_event("LLM", "response_ready", ms=int((time.perf_counter() - t0) * 1000))
+            text = strip_model_noise(r.choices[0].message.content or "")
+            ms = (time.perf_counter() - t0) * 1000
+            metrics.observe_llm(ms)
+            _record_llm("complete", s.resolved_llm_model, "openai_compat", ms, temperature=0.2)
+            log_event(
+                "LLM",
+                "response_ready",
+                model=s.resolved_llm_model,
+                ms=int(ms),
+            )
             return text or None
         except Exception as exc:
             metrics.llm_errors += 1
+            _record_llm("complete", s.resolved_llm_model, "openai_compat", (time.perf_counter() - t0) * 1000, status="error", error=str(exc)[:160])
             log_event("LLM", "error", error=str(exc)[:200])
             return None
 
@@ -59,8 +87,9 @@ class OllamaLLMProvider(LLMProvider):
 
         t0 = time.perf_counter()
         payload = {
-            "model": s.llm_model,
+            "model": s.resolved_llm_model,
             "stream": False,
+            "keep_alive": s.ollama_keep_alive or "30m",
             "options": {
                 "temperature": 0.2,
                 "num_predict": max_tokens,
@@ -75,16 +104,30 @@ class OllamaLLMProvider(LLMProvider):
                 r = await client.post(s.ollama_chat_url, json=payload)
                 r.raise_for_status()
                 data = r.json()
-            text = (
-                (data.get("message") or {}).get("content")
-                or data.get("response")
-                or ""
-            ).strip()
-            metrics.observe_llm((time.perf_counter() - t0) * 1000)
-            log_event("LLM", "response_ready", provider="ollama", ms=int((time.perf_counter() - t0) * 1000))
+            text = strip_model_noise(
+                (data.get("message") or {}).get("content") or data.get("response") or ""
+            )
+            ms = (time.perf_counter() - t0) * 1000
+            metrics.observe_llm(ms)
+            _record_llm("complete", s.resolved_llm_model, "ollama", ms, temperature=0.2)
+            log_event(
+                "LLM",
+                "response_ready",
+                provider="ollama",
+                model=s.resolved_llm_model,
+                ms=int(ms),
+            )
             return text or None
         except Exception as exc:
             metrics.llm_errors += 1
+            _record_llm(
+                "complete",
+                s.resolved_llm_model,
+                "ollama",
+                (time.perf_counter() - t0) * 1000,
+                status="error",
+                error=str(exc)[:160],
+            )
             log_event("LLM", "error", provider="ollama", error=str(exc)[:200])
             return None
 
@@ -103,6 +146,33 @@ def get_llm() -> LLMProvider:
     return _provider
 
 
+def reset_llm_provider() -> None:
+    """Clear singleton after config change (tests / hot reload)."""
+    global _provider
+    _provider = None
+
+
+def _record_llm(purpose: str, model: str, provider: str, ms: float, status: str = "success", **extra: Any) -> None:
+    from app.monitoring.trace import current_trace
+
+    tr = current_trace()
+    if tr:
+        tr.record_llm(
+            purpose=purpose,
+            model=model,
+            provider=provider,
+            latency_ms=ms,
+            status=status,
+            temperature=extra.get("temperature"),
+            prompt_version=extra.get("prompt_version"),
+            schema=extra.get("schema"),
+            validation=extra.get("validation"),
+            retry_count=int(extra.get("retry_count") or 0),
+            context_chars=extra.get("context_chars"),
+            error=extra.get("error"),
+        )
+
+
 async def complete(system: str, user: str, max_tokens: int = 400) -> str | None:
     return await get_llm().generate(system, user, max_tokens=max_tokens)
 
@@ -119,39 +189,72 @@ async def complete_chat(messages: list[dict[str, str]], max_tokens: int = 200) -
     try:
         if provider == "ollama":
             async with httpx.AsyncClient(timeout=s.llm_timeout_seconds) as client:
-                r = await client.post(s.ollama_chat_url, json={
-                    "model": s.llm_model,
-                    "stream": False,
-                    "options": {"temperature": 0.3, "num_predict": max_tokens},
-                    "messages": messages,
-                })
+                r = await client.post(
+                    s.ollama_chat_url,
+                    json={
+                        "model": s.resolved_llm_model,
+                        "stream": False,
+                        "keep_alive": s.ollama_keep_alive or "30m",
+                        "options": {"temperature": 0.3, "num_predict": max_tokens},
+                        "messages": messages,
+                    },
+                )
                 r.raise_for_status()
                 data = r.json()
-            text = ((data.get("message") or {}).get("content") or data.get("response") or "").strip()
+            text = strip_model_noise(
+                (data.get("message") or {}).get("content") or data.get("response") or ""
+            )
         else:
             from openai import AsyncOpenAI
-            client = AsyncOpenAI(base_url=s.openai_compat_base_url, api_key=s.llm_api_key or "not-needed", timeout=s.llm_timeout_seconds)
+
+            client = AsyncOpenAI(
+                base_url=s.openai_compat_base_url,
+                api_key=s.llm_api_key or "not-needed",
+                timeout=s.llm_timeout_seconds,
+            )
             r = await client.chat.completions.create(
-                model=s.llm_model,
+                model=s.resolved_llm_model,
                 messages=messages,
                 temperature=0.3,
                 max_tokens=max_tokens,
             )
-            text = (r.choices[0].message.content or "").strip()
-        metrics.observe_llm((time.perf_counter() - t0) * 1000)
-        log_event("LLM", "chat_response", ms=int((time.perf_counter() - t0) * 1000), msg_count=len(messages))
+            text = strip_model_noise(r.choices[0].message.content or "")
+        ms = (time.perf_counter() - t0) * 1000
+        metrics.observe_llm(ms)
+        _record_llm(
+            "chat",
+            s.resolved_llm_model,
+            provider,
+            ms,
+            temperature=0.3,
+            context_chars=sum(len(m.get("content") or "") for m in messages),
+        )
+        log_event(
+            "LLM",
+            "chat_response",
+            model=s.resolved_llm_model,
+            ms=int(ms),
+            msg_count=len(messages),
+        )
         return text or None
     except Exception as exc:
         metrics.llm_errors += 1
+        _record_llm(
+            "chat",
+            s.resolved_llm_model,
+            provider,
+            (time.perf_counter() - t0) * 1000,
+            status="error",
+            error=str(exc)[:160],
+        )
         log_event("LLM", "chat_error", error=str(exc)[:200])
         return None
 
 
-async def complete_json(system: str, user: str) -> dict[str, Any] | None:
-    text = await complete(system, user, max_tokens=500)
+def _parse_json_object(text: str | None) -> dict[str, Any] | None:
     if not text:
         return None
-    text = text.strip()
+    text = strip_model_noise(text)
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
         return None
@@ -160,3 +263,19 @@ async def complete_json(system: str, user: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     return data if isinstance(data, dict) else None
+
+
+async def complete_json(system: str, user: str, max_tokens: int = 700) -> dict[str, Any] | None:
+    """Parse structured JSON; retry once on malformed output without raising to callers."""
+    text = await complete(system, user, max_tokens=max_tokens)
+    data = _parse_json_object(text)
+    if data is not None:
+        return data
+    log_event("LLM", "json_parse_failed", retry=1)
+    retry_system = system + "\nReturn ONLY a valid JSON object. No markdown or commentary."
+    retry_user = (user or "") + "\n\nPrevious reply was not valid JSON. Fix it and return JSON only."
+    text2 = await complete(retry_system, retry_user, max_tokens=max_tokens)
+    data2 = _parse_json_object(text2)
+    if data2 is None:
+        log_event("LLM", "json_parse_failed_final")
+    return data2

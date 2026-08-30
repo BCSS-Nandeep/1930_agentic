@@ -20,6 +20,7 @@ from app.conversation.session import ConversationState
 from app.llm.prompts import GREETING_HI
 from app.monitoring.logging import log_event
 from app.monitoring.metrics import metrics
+from app.monitoring.trace import TRACE_STORE, StageEvent, mark_first_audio
 from app.stt import get_stt
 from app.telephony.serializer import clear_audio, outbound_media
 from app.tts import synthesize
@@ -77,7 +78,21 @@ async def run_media_session(ws: WebSocket, state: ConversationState) -> None:
             cancel.set()
             tts_task.cancel()
         cancel = asyncio.Event()
+        t_tts = time.perf_counter()
         pcm = await synthesize(text)
+        tts_ms = (time.perf_counter() - t_tts) * 1000
+        metrics.observe_tts(tts_ms)
+        mark_first_audio()
+        tr = current_trace()
+        if tr:
+            tr.emit(
+                StageEvent(
+                    component="tts",
+                    event="completed",
+                    latency_ms=round(tts_ms, 1),
+                    output_summary={"bytes": len(pcm)},
+                )
+            )
         log_event("AUDIO", "sent_to_twilio", bytes=len(pcm), call_id=str(state.call_id))
         tts_task = asyncio.create_task(send_pcm(ws, stream_sid, pcm, cancel))
         try:
@@ -145,6 +160,7 @@ async def run_media_session(ws: WebSocket, state: ConversationState) -> None:
                 last_voice = now
             elif speaking and (now - last_voice) * 1000 >= s.vad_min_silence_ms:
                 speaking = False
+                speech_ended_mono = time.perf_counter()
                 log_event("VAD", "speech_ended", call_id=str(state.call_id), bytes=len(speech_buf))
                 audio = bytes(speech_buf)
                 speech_buf = bytearray()
@@ -153,12 +169,32 @@ async def run_media_session(ws: WebSocket, state: ConversationState) -> None:
                 t_stt = time.perf_counter()
                 transcript = await stt.transcribe(audio, language=state.language)
                 stt_ms = (time.perf_counter() - t_stt) * 1000
+                metrics.observe_stt(stt_ms)
                 if not transcript.strip():
                     continue
                 t_turn = time.perf_counter()
                 result = await agent.turn(state, transcript)
+                if result.debug is not None:
+                    result.debug.setdefault("stt_ms", round(stt_ms, 1))
+                tid = (result.debug or {}).get("trace_id")
+                stored = TRACE_STORE.get(tid) if tid else None
+                if stored:
+                    stored.speech_ended_mono = speech_ended_mono
+                    stored.emit(
+                        StageEvent(
+                            component="stt",
+                            event="completed",
+                            latency_ms=round(stt_ms, 1),
+                            output_summary={"chars": len(transcript)},
+                        )
+                    )
                 metrics.observe_turn((time.perf_counter() - t_turn) * 1000 + stt_ms)
                 await play(result.reply_tts or result.reply)
+                # After TTS starts, annotate e2e voice on stored trace
+                if stored and stored.speech_ended_mono is not None:
+                    stored.first_audio_mono = time.perf_counter()
+                    stored.e2e_voice_ms = (stored.first_audio_mono - stored.speech_ended_mono) * 1000
+                    metrics.observe_e2e_voice(stored.e2e_voice_ms)
                 if result.done:
                     metrics.calls_completed += 1
                     await asyncio.sleep(0.4)

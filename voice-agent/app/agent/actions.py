@@ -29,6 +29,8 @@ class AgentAction:
     next_phase: ConversationPhase | None = None
     tool_name: str | None = None
     tool_args: dict[str, Any] = dc_field(default_factory=dict)
+    # Trusted structured facts for NLG — never reconstructed from raw chat text.
+    facts: dict[str, Any] = dc_field(default_factory=dict)
 
     def debug_dict(self) -> dict[str, Any]:
         return {
@@ -37,4 +39,5 @@ class AgentAction:
             "reason": self.reason,
             "next_phase": self.next_phase.value if self.next_phase else None,
             "tool_name": self.tool_name,
+            "facts": self.facts or None,
         }

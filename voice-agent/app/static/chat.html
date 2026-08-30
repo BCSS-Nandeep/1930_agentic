@@ -127,9 +127,11 @@
     const sendBtn = document.getElementById("send");
     const statusEl = document.getElementById("status");
     const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
-    // Chrome finalizes hi-IN phrases on short mid-sentence pauses when continuous=false.
-    // Wait this long after the last transcript update before sending to the agent.
-    const END_SILENCE_MS = 2000;
+    // Prefer Stop-to-send for short scraps; auto-send only after long silence + enough text.
+    const END_SILENCE_MS = 5500;
+    const END_SILENCE_LONG_MS = 8000; // longer stories
+    const LONG_UTTERANCE_CHARS = 80;
+    const MIN_AUTO_SEND_CHARS = 28; // blocks scraps like "मेरा"
     let sessionId = null;
     let busy = false;
     let listening = false;
@@ -138,6 +140,7 @@
     let finalParts = [];
     let interimText = "";
     let endTimer = null;
+    let listenStartedAt = 0;
 
     function setStatus(t) { statusEl.textContent = t || ""; }
 
@@ -148,6 +151,12 @@
       }
     }
 
+    function silenceBudgetMs() {
+      const live = liveTranscript();
+      if (live && live.length >= LONG_UTTERANCE_CHARS) return END_SILENCE_LONG_MS;
+      return END_SILENCE_MS;
+    }
+
     function liveTranscript() {
       const finals = finalParts.join(" ").replace(/\s+/g, " ").trim();
       const interim = (interimText || "").trim();
@@ -155,14 +164,42 @@
       return finals || interim;
     }
 
+    function compactLen(s) {
+      return (s || "").replace(/\s+/g, "").length;
+    }
+
+    function looksCompleteEnough(spoken) {
+      const t = (spoken || "").trim();
+      if (!t) return false;
+      if (/^(haan|han|haaji|yes|no|nahi|nahe|theek|sahi|ok|okay|ji|हाँ|हां|नहीं|ठीक)\s*[.!।]?$/i.test(t)) {
+        return true;
+      }
+      return compactLen(t) >= MIN_AUTO_SEND_CHARS;
+    }
+
     function scheduleEndOfSpeech() {
       clearEndTimer();
+      const elapsed = Date.now() - (listenStartedAt || Date.now());
+      if (elapsed < 800 && !liveTranscript()) return;
+      const wait = silenceBudgetMs();
       endTimer = setTimeout(() => {
         endTimer = null;
+        if (!wantListen || busy) return;
         const spoken = liveTranscript();
-        if (!spoken || !wantListen) return;
+        if (!spoken) return;
+        if ((interimText || "").trim()) {
+          scheduleEndOfSpeech();
+          return;
+        }
+        if (!looksCompleteEnough(spoken)) {
+          setStatus(
+            spoken +
+              "  ·  baat adhoori — aage boliye, ya Stop dabayein"
+          );
+          return;
+        }
         finishUtterance(spoken);
-      }, END_SILENCE_MS);
+      }, wait);
     }
 
     function finishUtterance(spoken) {
@@ -308,16 +345,22 @@
       finalParts = [];
       interimText = "";
       wantListen = true;
+      listenStartedAt = Date.now();
       rec = new Rec();
       rec.lang = "hi-IN";
       rec.interimResults = true;
       // continuous=true keeps listening across mid-sentence pauses (hi-IN often finalizes early).
       rec.continuous = true;
+      rec.maxAlternatives = 1;
       rec.onstart = () => {
         listening = true;
         micBtn.classList.add("listening");
         micBtn.textContent = "Stop";
-        setStatus("Sun raha hoon… boliye (rukne ke ~2s baad bhejega).");
+        const sec = Math.round(silenceBudgetMs() / 1000);
+        setStatus(
+          "Sun raha hoon… poori baat boliye. Poora hone par Stop dabayein " +
+          "(ya ~" + sec + "s khamoshi + enough text)."
+        );
       };
       rec.onerror = (ev) => {
         if (ev.error === "aborted" || ev.error === "no-speech") return;
@@ -335,8 +378,26 @@
       };
       rec.onend = () => {
         // Chrome often ends the session even with continuous=true; restart while still listening.
+        // Clear silence timer during restart so a mid-sentence gap does not auto-send.
         if (wantListen && !busy) {
+          clearEndTimer();
           try { rec.start(); } catch (_) {}
+          if (liveTranscript()) {
+            endTimer = setTimeout(() => {
+              endTimer = null;
+              if (!wantListen || busy) return;
+              const spoken = liveTranscript();
+              if (!spoken || (interimText || "").trim()) {
+                if (spoken) scheduleEndOfSpeech();
+                return;
+              }
+              if (!looksCompleteEnough(spoken)) {
+                setStatus(spoken + "  ·  baat adhoori — aage boliye, ya Stop dabayein");
+                return;
+              }
+              finishUtterance(spoken);
+            }, silenceBudgetMs() + 1000);
+          }
           return;
         }
         listening = false;
@@ -347,14 +408,18 @@
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
           const t = ev.results[i][0].transcript;
           if (ev.results[i].isFinal) {
-            finalParts.push(t.trim());
+            const piece = t.trim();
+            if (piece) finalParts.push(piece);
             interimText = "";
           } else {
             interimText = t;
           }
         }
         const live = liveTranscript();
-        if (live) setStatus(live);
+        if (live) {
+          const sec = Math.round(silenceBudgetMs() / 1000);
+          setStatus(live + "  ·  (~" + sec + "s khamoshi = bhej / Stop = abhi)");
+        }
         // Do NOT send on first isFinal — wait for end-of-speech silence.
         if (live) scheduleEndOfSpeech();
       };

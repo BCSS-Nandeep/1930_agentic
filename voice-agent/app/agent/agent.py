@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -10,32 +10,26 @@ from app.agent.confirmation import (
     can_finalize,
     is_affirmative,
     is_correction_request,
+    is_denial,
     officer_summary,
-    spoken_summary,
 )
-from app.agent.context_builder import build_context
-from app.agent.dialogue_policy import ConversationAction
-from app.agent.extraction import extract_grievance_information, extract_narrative
 from app.agent.facts import FactStatus
-from app.agent.intent_router import FastIntent, route_fast_intent
-from app.agent.nlg import compose_response, maybe_rephrase
-from app.agent.question_engine import get_missing_required_fields, is_grievance_complete
-from app.agent.question_planner import commit_planner_phase, plan_next
-from app.agent.repair import repair_stt
+from app.agent.intent_router import FastIntent
+from app.agent.language_agent import TurnIntent, language_agent
+from app.agent.nlg import (
+    build_response_context,
+    maybe_rephrase,
+    story_facts_from_state,
+)
 from app.agent.response_formatter import format_agent_reply_for_tts
-from app.agent.safety import INJECTION_REFUSAL_HI, contains_secret, is_injection, mask_secrets, refusal_for
 from app.agent.schema import CompletionStatus, Grievance
-from app.agent.state import ConversationPhase, TurnDebug
+from app.agent.state import ConversationPhase
 from app.agent.tools import builtins as _tools_builtins  # noqa: F401 — register tools
-from app.agent.tools.executor import EXECUTOR
-from app.agent.validator import apply_patch
-from app.agent.workflow import sync_phase
 from app.config import get_settings
-from app.conversation.manager import SESSION_MANAGER
 from app.conversation.session import ConversationState
 from app.conversation.summary import update_conversation_summary
-from app.llm.prompts import CLOSING_HI, CORRECTION_PROMPT_HI, GIVE_UP_HI, GREETING_HI, STT_FAIL_HI
 from app.monitoring.logging import log_event
+from app.monitoring.trace import current_trace, end_turn
 
 
 @dataclass
@@ -47,6 +41,35 @@ class TurnResult:
     # Presentation form for TTS (identifiers spelled). Stored reply stays human-readable.
     reply_tts: str = ""
     interruption_generation: int = 0
+
+
+def _looks_incomplete_fragment(text: str) -> bool:
+    """STT often emits one word ('मेरा') before the rest of the story."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if is_affirmative(t) or is_denial(t) or is_correction_request(t):
+        return False
+    from app.agent.finance import is_count_only_utterance, parse_transaction_count
+
+    if is_count_only_utterance(t) or parse_transaction_count(t):
+        return False
+    # Short payment-method / channel answers are complete ("UPI से", "card").
+    if re.search(
+        r"\b(upi|neft|imps|rtgs|card|debit|credit|cash|gpay|phonepe|paytm|bhim|"
+        r"net\s*banking|wallet)\b",
+        t,
+        re.I,
+    ):
+        return False
+    # Pure amount answers are complete.
+    digits = re.sub(r"[^\d]", "", t)
+    if digits.isdigit() and 100 <= int(digits) <= 100_000_000 and len(t) < 24:
+        return False
+    compact = re.sub(r"\s+", "", t)
+    if len(compact) <= 8 and len(t.split()) <= 2:
+        return True
+    return False
 
 
 def _priority(grievance: Grievance) -> tuple[str, str]:
@@ -62,6 +85,74 @@ def _priority(grievance: Grievance) -> tuple[str, str]:
     if amount is not None and amount >= 10000:
         return "HIGH", "AI recommendation only: moderate-to-high reported loss."
     return "MEDIUM", "AI recommendation only: default pending human review."
+
+
+async def _resolve_confirm_intent(
+    text: str,
+    state: ConversationState,
+    fast: object,
+) -> TurnIntent:
+    """LLM-first yes/no/correct for confirmation turns; thin heuristics as offline fallback."""
+    settings = get_settings()
+    awaiting = bool(state.awaiting_confirmation or state.awaiting_amount_confirm)
+
+    if settings.is_agentic_language and settings.llm_configured and awaiting:
+        intent, conf = await language_agent.classify_intent(
+            text,
+            awaiting_confirm=True,
+            last_agent_reply=state.last_agent_reply or "",
+        )
+        if intent != TurnIntent.UNCLEAR and conf >= 0.35:
+            return intent
+        # Still prefer LLM guess over regex when agentic, even at low conf for short replies.
+        if intent != TurnIntent.UNCLEAR and len(text.strip()) < 24:
+            return intent
+
+    fi = getattr(fast, "intent", FastIntent.NONE)
+    if fi == FastIntent.AFFIRM or (is_affirmative(text) and len(text) < 48):
+        return TurnIntent.AFFIRM
+    if fi in {FastIntent.CORRECT, FastIntent.DENY} or (
+        is_correction_request(text) and len(text) < 48
+    ):
+        return TurnIntent.CORRECT if fi == FastIntent.CORRECT or is_correction_request(text) else TurnIntent.DENY
+    if is_denial(text) and len(text) < 48:
+        return TurnIntent.DENY
+    return TurnIntent.UNCLEAR
+
+
+async def _speak_turn(
+    *,
+    draft: str,
+    decision: object,
+    state: ConversationState,
+    user_text: str,
+    facts: dict | None = None,
+    confirmation_target: str | None = None,
+) -> str:
+    """Dynamic speak: LanguageAgent primary, NLG rephrase fallback, draft last resort."""
+    rctx = build_response_context(
+        decision,  # type: ignore[arg-type]
+        state,
+        draft=draft,
+        facts=facts,
+        confirmation_target=confirmation_target,
+        user_text=user_text,
+    )
+    settings = get_settings()
+    if settings.is_agentic_language and settings.llm_configured and settings.nlg_use_llm:
+        spoken = await language_agent.speak(
+            must_ask_field=getattr(decision, "target_field", None),
+            trusted_finance=rctx.facts,
+            trusted_story=rctx.story or story_facts_from_state(state),
+            user_text=user_text,
+            situation_summary=state.last_situation_summary or "",
+            language=rctx.language,
+            fallback_draft=draft,
+            phase=state.phase.value,
+        )
+        if spoken and spoken.strip():
+            return spoken
+    return await maybe_rephrase(draft, decision, state, user_text, response_ctx=rctx)  # type: ignore[arg-type]
 
 
 def _detect_language(text: str, current: str) -> str:
@@ -82,10 +173,12 @@ def _detect_language(text: str, current: str) -> str:
 
 
 def save_grievance(grievance: Grievance) -> str:
-    path = get_settings().grievance_dir() / f"{grievance.call_id}.json"
-    path.write_text(json.dumps(grievance.dump_public(), ensure_ascii=False, indent=2), encoding="utf-8")
-    log_event("AGENT", "grievance_saved", path=str(path), call_id=str(grievance.call_id))
-    return str(path)
+    """Persist once per call_id via idempotent filing helper."""
+    from app.agent.filing import file_grievance
+
+    ticket_id, path, _created = file_grievance(grievance)
+    log_event("AGENT", "grievance_saved", path=path, call_id=str(grievance.call_id), ticket_id=ticket_id)
+    return path
 
 
 def _merge_narrative(state: ConversationState, cues: dict) -> None:
@@ -127,11 +220,26 @@ def _emit(state: ConversationState, reply: str, *, done: bool = False, next_fiel
     state.agent_speaking = True
     update_conversation_summary(state)
     tts = format_agent_reply_for_tts(reply)
+    dbg = dict(debug or {})
+    tr = current_trace()
+    if tr:
+        action = dbg.get("node") or dbg.get("decision") or tr.agent_action
+        end_turn(
+            tr,
+            reply=reply,
+            phase=state.phase.value,
+            action=str(action) if action else None,
+            facts_after=state.grievance.dump_public(),
+        )
+        dbg["trace_id"] = tr.trace_id
+        dbg["latency"] = tr.latency_breakdown()
+        if get_settings().debug or get_settings().trace_logging_enabled:
+            dbg["trace_timeline"] = tr.timeline_text()
     return TurnResult(
         reply=reply,
         done=done,
         next_field=next_field,
-        debug=debug or {},
+        debug=dbg,
         reply_tts=tts,
         interruption_generation=state.interruption_generation,
     )
@@ -139,227 +247,46 @@ def _emit(state: ConversationState, reply: str, *, done: bool = False, next_fiel
 
 class GrievanceAgent:
     async def turn(self, state: ConversationState, user_text: str) -> TurnResult:
-        """Main entry. Contract preserved: returns TurnResult(reply, done, next_field, debug)."""
-        debug: dict = {"tools": [], "architecture": "phase1-15"}
-        settings = get_settings()
-        turn_gen = state.interruption_generation
-        raw = mask_secrets(user_text or "").strip()
-        text = repair_stt(raw)
+        """Main entry. LangGraph orchestrates existing Hybrid B nodes when enabled."""
+        from app.agent.langgraph_runtime import run_grievance_turn
 
-        if not state.greeted:
-            state.greeted = True
-            state.phase = ConversationPhase.DISCOVERY
-            if not text:
-                state.messages.append({"role": "assistant", "content": GREETING_HI})
-                log_event("AGENT", "greeting")
-                td = TurnDebug(turn=state.turn_index, decision="GREETING", agent=GREETING_HI)
-                state.last_debug = td.render()
-                return _emit(state, GREETING_HI, debug={"node": "greeting", "trace": state.last_debug, "phase": state.phase.value})
-
-        if not text:
-            state.failures += 1
-            if state.failures >= settings.max_failures:
-                state.grievance.completion_status = CompletionStatus.ABORTED
-                return _emit(state, GIVE_UP_HI, done=True, debug={"node": "give_up"})
-            return _emit(state, STT_FAIL_HI, debug={"node": "silence"})
-
-        state.turn_index += 1
-        state.language = _detect_language(text, state.language)
-        state.grievance.language = state.language
-        state.grievance.victim.preferred_language = state.language
-        sync_phase(state)
-
-        if contains_secret(user_text):
-            debug["tools"].append("safety")
-            reply = refusal_for(state.language)
-            state.messages.append({"role": "user", "content": mask_secrets(user_text)})
-            state.messages.append({"role": "assistant", "content": reply})
-            return _emit(state, reply, debug=debug)
-
-        if is_injection(text):
-            debug["tools"].append("prompt_guard")
-            return _emit(state, INJECTION_REFUSAL_HI, debug=debug)
-
-        if len(state.messages) >= settings.max_conversation_turns * 2:
-            state.grievance.completion_status = CompletionStatus.ABORTED
-            return _emit(state, GIVE_UP_HI, done=True, debug={"node": "max_turns"})
-
-        # Stale turn after barge-in
-        if state.interruption_generation != turn_gen:
-            return _emit(state, "", debug={"node": "stale_interrupted"})
-
-        state.messages.append({"role": "user", "content": text})
-        ctx = build_context(state, text)
-        debug["context"] = {
-            "phase": ctx.phase.value,
-            "missing": ctx.missing_fields[:8],
-            "recent_turns": len(ctx.recent_turns),
-        }
-
-        # --- Fast intent router (before LLM extract) ---
-        fast = route_fast_intent(text, state)
-        debug["fast_intent"] = fast.intent.value
-
-        if fast.intent == FastIntent.REPEAT_LAST and fast.decision and fast.decision.template:
-            reply = fast.decision.template
-            state.messages.append({"role": "assistant", "content": reply})
-            return _emit(state, reply, next_field=state.last_question_field, debug={**debug, "node": "repeat"})
-
-        if state.awaiting_confirmation and not state.awaiting_correction:
-            if fast.intent == FastIntent.AFFIRM or is_affirmative(text):
-                state.grievance.confirmed = True
-                state.phase = ConversationPhase.COMPLETION
-                return self._finalize(state, debug)
-            if fast.intent in {FastIntent.CORRECT, FastIntent.DENY} or (
-                is_correction_request(text) and len(text) < 48
-            ):
-                state.awaiting_correction = True
-                state.grievance.confirmed = False
-                state.awaiting_confirmation = False
-                state.phase = ConversationPhase.CLARIFICATION
-                reply = CORRECTION_PROMPT_HI
-                state.messages.append({"role": "assistant", "content": reply})
-                return _emit(state, reply, next_field="correction", debug={**debug, "node": "correction"})
-
-            if not fast.skip_llm_extract:
-                extra = await extract_grievance_information(
-                    text, state.grievance.dump_public(), state.grievance.call_started_at, last_field=None
-                )
-            else:
-                extra = {}
-            useful = {
-                k: v
-                for k, v in extra.items()
-                if k != "incident.description" and v not in (None, "", [], False)
-            }
-            if useful and not (is_affirmative(text) and len(text) < 24):
-                apply_patch(state.grievance, extra, reason="confirmation_update")
-                _commit_facts(state, extra)
-                reply = spoken_summary(state.grievance)
-                state.messages.append({"role": "assistant", "content": reply})
-                return _emit(state, reply, next_field="confirm", debug={**debug, "node": "confirm_updated", "patch": extra})
-            reply = "Kya ye sahi hai? Haan ya nahi mein bataiye."
-            state.messages.append({"role": "assistant", "content": reply})
-            return _emit(state, reply, next_field="confirm", debug={**debug, "node": "confirm_repeat"})
-
-        last_field = state.last_question_field
-        cues = extract_narrative(text)
-        _merge_narrative(state, cues)
-
-        patch: dict = {}
-        if not fast.skip_llm_extract:
-            patch = await extract_grievance_information(
-                text,
-                state.grievance.dump_public(),
-                state.grievance.call_started_at,
-                last_field=last_field,
-                recent_messages=ctx.recent_turns,
-            )
-            debug["tools"].append("extract")
-        debug["patch"] = patch
-        reason = "correction" if state.awaiting_correction else "extraction"
-        apply_patch(state.grievance, patch, reason=reason)
-        updates = _commit_facts(state, patch)
-        if state.awaiting_correction:
-            state.awaiting_correction = False
-        sync_phase(state)
-
-        duplicate = last_field is not None and last_field in state.asked_questions
-        decision = plan_next(state)
-        if decision.target_field == last_field and state.ask_counts.get(last_field, 0) >= 2:
-            duplicate = True
-            decision = plan_next(state)
-
-        # Optional read-only tool when planner requests CALL_TOOL
-        if decision.action == ConversationAction.CALL_TOOL and decision.tool_name:
-            tool_res = await EXECUTOR.execute(
-                decision.tool_name,
-                decision.tool_args or {},
-                phase=state.phase,
-                state=state,
-                authorized=True,
-            )
-            debug["tool_result"] = {"ok": tool_res.ok, "error": tool_res.error, "name": tool_res.name}
-            if tool_res.ok and tool_res.data.get("message_hi"):
-                reply = str(tool_res.data["message_hi"])
-                state.messages.append({"role": "assistant", "content": reply})
-                commit_planner_phase(state, decision)
-                return _emit(state, reply, debug=debug)
-
-        agent_action = decision.to_agent_action()
-        debug["action"] = agent_action.debug_dict()
-
-        if decision.action == ConversationAction.CONFIRM_INFORMATION or is_grievance_complete(state.grievance):
-            state.awaiting_confirmation = True
-            state.phase = ConversationPhase.CONFIRMATION
-            state.grievance.completion_status = CompletionStatus.AWAITING_CONFIRMATION
-            reply = spoken_summary(state.grievance)
-            state.messages.append({"role": "assistant", "content": reply})
-            td = TurnDebug(
-                turn=state.turn_index,
-                user=text,
-                extracted=patch,
-                state_update=updates,
-                fraud_type=state.grievance.incident.fraud_category.value,
-                missing_critical=get_missing_required_fields(state.grievance),
-                last_questions=state.last_agent_questions[-3:],
-                duplicate=duplicate,
-                decision=ConversationAction.CONFIRM_INFORMATION.value,
-                target="confirm",
-                agent=reply,
-                reason=decision.reason,
-            )
-            state.last_debug = td.render()
-            debug["trace"] = state.last_debug
-            return _emit(state, reply, next_field="confirm", debug=debug)
-
-        spoken = compose_response(decision, state, patch)
-        spoken = await maybe_rephrase(spoken, decision, state, text)
-        if decision.target_field:
-            state.asked_questions.add(decision.target_field)
-            state.ask_counts[decision.target_field] = state.ask_counts.get(decision.target_field, 0) + 1
-            if state.ask_counts[decision.target_field] > 1:
-                duplicate = True
-            state.last_question_field = decision.target_field
-        commit_planner_phase(state, decision)
-        state.last_agent_questions.append(spoken)
-        state.messages.append({"role": "assistant", "content": spoken})
-        td = TurnDebug(
-            turn=state.turn_index,
-            user=text,
-            extracted=patch,
-            state_update=updates,
-            fraud_type=state.grievance.incident.fraud_category.value,
-            missing_critical=get_missing_required_fields(state.grievance),
-            last_questions=state.last_agent_questions[-3:],
-            duplicate=duplicate,
-            decision=decision.action.value,
-            target=decision.target_field,
-            agent=spoken,
-            reason=decision.reason,
-        )
-        state.last_debug = td.render()
-        debug["trace"] = state.last_debug
-        debug["decision"] = decision.action.value
-        debug["target"] = decision.target_field
-        debug["session"] = SESSION_MANAGER.runtime_dict(state)
-        log_event("AGENT", "next_question_selected", field=decision.target_field, call_id=str(state.call_id))
-        return _emit(state, spoken, next_field=decision.target_field, debug=debug)
+        return await run_grievance_turn(self, state, user_text)
 
     def _finalize(self, state: ConversationState, debug: dict) -> TurnResult:
+        from app.agent.filing import already_filed, closing_with_ticket, file_grievance
+
         g = state.grievance
+        if already_filed(g) and g.ticket_id:
+            msg = closing_with_ticket(g.ticket_id, state.language)
+            debug["saved"] = str(get_settings().grievance_dir() / f"{g.call_id}.json")
+            debug["complete"] = True
+            debug["duplicate_file"] = True
+            state.phase = ConversationPhase.COMPLETION
+            if not state.messages or state.messages[-1].get("content") != msg:
+                state.messages.append({"role": "assistant", "content": msg})
+            log_event("AGENT", "finalized_duplicate", call_id=str(state.call_id), ticket_id=g.ticket_id)
+            return _emit(state, msg, done=True, debug=debug)
+
         g.ai_summary = officer_summary(g)
         g.priority_recommendation, g.priority_reason = _priority(g)
-        g.completion_status = CompletionStatus.COMPLETED
         g.confirmed = True
-        path = save_grievance(g)
+        prev_status = g.completion_status
+        g.completion_status = CompletionStatus.COMPLETED
+        try:
+            ticket_id, path, created = file_grievance(g)
+        except OSError:
+            g.completion_status = prev_status
+            raise
         debug["saved"] = path
         debug["complete"] = can_finalize(g)
+        debug["ticket_id"] = ticket_id
+        debug["file_created"] = created
         state.end_time = datetime.now(timezone.utc).isoformat()
         state.phase = ConversationPhase.COMPLETION
-        state.messages.append({"role": "assistant", "content": CLOSING_HI})
-        log_event("AGENT", "finalized", call_id=str(state.call_id), path=path)
-        return _emit(state, CLOSING_HI, done=True, debug=debug)
+        msg = closing_with_ticket(ticket_id, state.language)
+        state.messages.append({"role": "assistant", "content": msg})
+        log_event("AGENT", "finalized", call_id=str(state.call_id), path=path, ticket_id=ticket_id)
+        return _emit(state, msg, done=True, debug=debug)
 
 
 agent = GrievanceAgent()

@@ -59,11 +59,17 @@ class Incident(BaseModel):
 
 class FinancialLoss(BaseModel):
     occurred: bool | None = None
-    amount: float | None = None
+    amount: float | None = None  # canonical TOTAL loss
+    amount_per_transaction: float | None = None
+    transaction_count: int | None = None
+    total_amount: float | None = None  # mirrors amount when computed
+    # Heterogeneous debits: [{amount, count}, ...] — total = Σ amount×count
+    debit_legs: list[dict[str, Any]] = Field(default_factory=list)
     amount_min: float | None = None
     amount_max: float | None = None
     approximate: bool = False
     currency: str = "INR"
+    amount_confirmed: bool = False
 
 
 class TransactionInfo(BaseModel):
@@ -121,11 +127,13 @@ class Grievance(BaseModel):
     completion_status: CompletionStatus = CompletionStatus.IN_PROGRESS
     call_started_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     corrections: list[Correction] = Field(default_factory=list)
+    ticket_id: str | None = None  # assigned once on confirmed file; never regenerated
 
     def dump_public(self) -> dict[str, Any]:
         """Final JSON: nulls for missing scalars; empty objects stay objects."""
         return {
             "call_id": str(self.call_id),
+            "ticket_id": self.ticket_id,
             "language": self.language,
             "fraud_category": self.incident.fraud_category.value
             if self.incident.fraud_category != FraudType.UNKNOWN
@@ -145,10 +153,15 @@ class Grievance(BaseModel):
             "financial_loss": {
                 "occurred": self.financial_loss.occurred,
                 "amount": self.financial_loss.amount,
+                "amount_per_transaction": self.financial_loss.amount_per_transaction,
+                "transaction_count": self.financial_loss.transaction_count,
+                "total_amount": self.financial_loss.total_amount or self.financial_loss.amount,
+                "debit_legs": self.financial_loss.debit_legs or None,
                 "amount_min": self.financial_loss.amount_min,
                 "amount_max": self.financial_loss.amount_max,
                 "approximate": self.financial_loss.approximate,
                 "currency": self.financial_loss.currency,
+                "amount_confirmed": self.financial_loss.amount_confirmed or None,
             },
             "transaction": {
                 "method": self.transaction.method,

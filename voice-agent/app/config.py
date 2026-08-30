@@ -39,15 +39,37 @@ class Settings(BaseSettings):
     indicconformer_enabled: bool = False
     indicconformer_model_path: str = ""
 
-    llm_provider: str = "vllm"
+    llm_provider: str = "ollama"
     llm_base_url: str = ""
-    llm_model: str = "Qwen/Qwen2.5-7B-Instruct"
+    llm_model: str = "qwen3:14b"
     llm_api_key: str = "not-needed"
-    llm_timeout_seconds: float = 45.0
-    nlg_use_llm: bool = False
+    llm_timeout_seconds: float = 90.0
+    # Preferred aliases (map onto llm_*). Env: OLLAMA_BASE_URL / OLLAMA_MODEL
+    ollama_base_url: str = ""
+    ollama_model: str = ""
+    # Keep model resident in VRAM between turns (Ollama). "-1" = forever; "30m" etc.
+    ollama_keep_alive: str = "30m"
+    nlg_use_llm: bool = True
+    # agentic = Qwen semantic brain (recommended). llm_first ≈ agentic. heuristic = offline only.
+    language_agent_mode: str = "agentic"
+    # Language brain: semantic understanding + financial critic (Hybrid B complements).
+    semantic_agent_enabled: bool = True
+    extraction_critic_enabled: bool = True
+    semantic_tool_loop_enabled: bool = True
+    semantic_tool_loop_max_steps: int = 2
 
     cors_origins: str = "*"
     chat_api_token: str = ""
+
+    # Architecture X-ray / observability
+    trace_logging_enabled: bool = True
+    trace_redaction: bool = True
+    trace_store_max_turns: int = 200
+    # Allow /api/dev/trace/* in production when true (still requires CHAT_API_TOKEN).
+    trace_debug_api: bool = False
+    # LangGraph orchestration of existing Hybrid B nodes (not a civic-ticket rewrite).
+    langgraph_enabled: bool = True
+    langgraph_max_extract_retries: int = 1
 
     @property
     def is_production(self) -> bool:
@@ -101,15 +123,25 @@ class Settings(BaseSettings):
     vllm_max_model_len: int = 4096
 
     @property
+    def resolved_llm_base_url(self) -> str:
+        """Central Ollama/OpenAI base — prefer OLLAMA_BASE_URL when set."""
+        return (self.ollama_base_url or self.llm_base_url or "").rstrip("/")
+
+    @property
+    def resolved_llm_model(self) -> str:
+        """Central model name — prefer OLLAMA_MODEL when set. Never hardcode in call sites."""
+        return (self.ollama_model or self.llm_model or "").strip()
+
+    @property
     def openai_compat_base_url(self) -> str:
-        raw = (self.llm_base_url or "").rstrip("/")
+        raw = self.resolved_llm_base_url
         if not raw:
             return ""
         return raw if raw.endswith("/v1") else raw + "/v1"
 
     @property
     def ollama_chat_url(self) -> str:
-        raw = (self.llm_base_url or "").rstrip("/")
+        raw = self.resolved_llm_base_url
         if not raw:
             return ""
         if raw.endswith("/api/chat"):
@@ -119,8 +151,13 @@ class Settings(BaseSettings):
     @property
     def llm_configured(self) -> bool:
         if self.llm_provider == "ollama":
-            return bool(self.ollama_chat_url)
-        return bool(self.openai_compat_base_url)
+            return bool(self.ollama_chat_url and self.resolved_llm_model)
+        return bool(self.openai_compat_base_url and self.resolved_llm_model)
+
+    @property
+    def is_agentic_language(self) -> bool:
+        mode = (self.language_agent_mode or "agentic").strip().lower()
+        return mode in {"agentic", "llm_first"}
 
     @property
     def twilio_configured(self) -> bool:

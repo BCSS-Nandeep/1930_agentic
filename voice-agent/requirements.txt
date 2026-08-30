@@ -11,6 +11,8 @@ pytest==8.3.5
 pytest-asyncio==0.26.0
 twilio==9.6.0
 edge-tts==7.0.2
+langgraph==0.3.25
+langchain-core==0.3.51
 
 # Optional — install when hardware / models are available:
 # faster-whisper

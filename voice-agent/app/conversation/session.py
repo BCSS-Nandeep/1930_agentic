@@ -25,6 +25,7 @@ class ConversationState:
     greeted: bool = False
     awaiting_confirmation: bool = False
     awaiting_correction: bool = False
+    awaiting_amount_confirm: bool = False
     failures: int = 0
     last_question_field: str | None = None
     generation: int = 0
@@ -42,6 +43,7 @@ class ConversationState:
     interruption_generation: int = 0
     last_agent_reply: str = ""
     agent_speaking: bool = False
+    last_situation_summary: str = ""
 
     def __post_init__(self) -> None:
         self.grievance.call_id = self.call_id

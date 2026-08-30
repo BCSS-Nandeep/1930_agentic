@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.agent.finance import apply_financial_semantics, is_count_only_utterance, parse_transaction_count
 from app.agent.schema import FraudType
 from app.config import get_settings
 from app.llm.client import complete_json
@@ -30,7 +31,10 @@ UPI_HINTS = (
     "यूपीआई", "यूपी आई", "यू पी आई", "फोनपे", "फोन पे", "गूगल पे", "पेटीएम",
 )
 CARD_HINTS = ("debit card", "credit card", "atm card", "card", "debit", "credit", "cvv", "swipe", "कार्ड", "डेबिट")
-PHISH_HINTS = ("phishing", "otp link", "kyc link", "fake website", "phishing link")
+PHISH_HINTS = (
+    "phishing", "otp link", "kyc link", "fake website", "phishing link",
+    "otp aaya", "otp आया", "ओटीपी", "otp", "link click", "link par click", "लिंक क्लिक",
+)
 KYC_HINTS = ("kyc", "केवाईसी", "kyc update", "account freeze kyc")
 INVEST_HINTS = ("investment", "trading", "crypto", "forex", "profit", "telegram", "tips")
 JOB_HINTS = ("job", "naukri", "registration fee", "work from home")
@@ -70,6 +74,15 @@ PLATFORMS = {
     "paytm": "Paytm",
     "पेटीएम": "Paytm",
     "bhim": "BHIM",
+    "amazon": "Amazon",
+    "amezon": "Amazon",
+    "अमेजन": "Amazon",
+    "अमेजॉन": "Amazon",
+    "अमेज़ॉन": "Amazon",
+    "अमेज़ॉन": "Amazon",
+    "अमेजान": "Amazon",
+    "flipkart": "Flipkart",
+    "फ्लिपकार्ट": "Flipkart",
 }
 
 GREETING_RE = re.compile(
@@ -80,7 +93,18 @@ GREETING_RE = re.compile(
 
 AMOUNT_RE = re.compile(
     r"(?:rs\.?|inr|₹|rupees?|rupaye|रुपये)\s*([0-9]{1,3}(?:,[0-9]{2,3})+|[0-9]{3,})|"
-    r"([0-9]{1,3}(?:,[0-9]{2,3})+|[0-9]{4,})\s*(?:rs\.?|inr|rupees?|rupaye|रुपये)?",
+    r"([0-9]{1,3}(?:,[0-9]{2,3})+|[0-9]{3,})\s*(?:rs\.?|inr|rupees?|rupaye|रुपये)?",
+    re.I,
+)
+# Prefer amounts tied to debit/loss over incidental purchase prices.
+LOSS_AMOUNT_CUE_RE = re.compile(
+    r"(कट|kat|cut|debit|deduct|nikal|निकल|chale|chal\s*gaye|gayab|गायब|loss|fraud|"
+    r"unauthorized|scam|dhokha)",
+    re.I,
+)
+PURCHASE_AMOUNT_CUE_RE = re.compile(
+    r"(product|प्रोडक्ट|order|shopping|liya|लीया|खरीदा|bought|purchase|item|सामान|"
+    r"delivery|डिलीवरी|price|कीमत|मोल)",
     re.I,
 )
 RANGE_RE = re.compile(
@@ -88,6 +112,7 @@ RANGE_RE = re.compile(
     re.I,
 )
 DIGIT_HAZAAR_RE = re.compile(r"\b([0-9]{1,3})\s*(hazaar|hazar|thousand|हजार)\b", re.I)
+K_AMOUNT_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*k\b", re.I)
 HAZAAR_RE = re.compile(
     r"(pachaas|pachas|pachis|pachees|bees|das|chalis|chaalis|saath|ek|do|teen|char|paanch|"
     r"पचास|पच्चीस|चालीस|बीस|दस)\s*(hazaar|hazar|thousand|हजार)",
@@ -107,12 +132,14 @@ NO_LOSS_RE = re.compile(
     re.I,
 )
 LOSS_RE = re.compile(
-    r"(chale gaye|chal gaye|paise gaye|paisa gaya|nikal gaye|debit ho|unauthorized|"
-    r"cut ho gaye|cut ho gaya|cut hua|kat hua|kat gaye|kat gaya|"
+    r"(chale gaye|chal gaye|paise gaye|paisa gaya|paisa chala|paise chale|nikal gaye|debit ho|debited|deducted|"
+    r"unauthorized|cut ho gaye|cut ho gaya|cut hua|cut gaya|cut gaye|"
+    r"kat hua|kat gaye|kat gaya|kate\b|katwa|"
     r"transfer ho gaye|loss hua|fraud ho gaya|पैसे चले|पैसे गए|पैसे निकल|"
     r"रकम गई|रकम गयी|रकम कट|पैसा गया|पैसा गयी|पैसा गई|पैसे कट|पैसा कट|"
-    r"गायब हुआ|गायब हो|कट गए|कट गया|कट गया|कट हुआ|कट हुई|कट हुए|कटे|"
-    r"चला गया|चला गई|चल गई|चल गया|निकल गया|निकल गई|निकल गए)",
+    r"गायब हुआ|गायब हो|कट गए|कट गया|कट हुआ|कट हुई|कट हुए|कटे|कटवा|"
+    r"चला गया|चला गई|चला गए|चल गई|चल गया|चल गए|निकल गया|निकल गई|निकल गए|"
+    r"money (?:was |got )?(?:deducted|debited|cut)|amount (?:was |got )?(?:deducted|debited))",
     re.I,
 )
 
@@ -205,6 +232,21 @@ def classify_fraud(text: str) -> FraudType:
     return best
 
 
+def _window_score(text: str, start: int, end: int) -> int:
+    """Higher = more likely the fraud-loss amount (not product price)."""
+    left = max(0, start - 40)
+    right = min(len(text), end + 40)
+    ctx = text[left:right]
+    score = 0
+    if LOSS_AMOUNT_CUE_RE.search(ctx):
+        score += 5
+    if PURCHASE_AMOUNT_CUE_RE.search(ctx):
+        score -= 4
+    # Prefer later mentions slightly when scores tie (story usually ends with the loss).
+    score += start // 200
+    return score
+
+
 def _parse_amount(text: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     lowered = text.lower()
@@ -235,16 +277,37 @@ def _parse_amount(text: str) -> dict[str, Any]:
         out["amount"] = float(dh.group(1)) * 1000
         out["approximate"] = "aas paas" in lowered or "around" in lowered or "lagbhag" in lowered or "करीब" in text
         return out
-    am = AMOUNT_RE.search(text) or AMOUNT_RE.search(text.replace(",", ""))
-    if am:
-        raw = next(g for g in am.groups() if g)
+    km = K_AMOUNT_RE.search(lowered)
+    if km:
+        out["amount"] = float(km.group(1)) * 1000
+        out["approximate"] = "aas paas" in lowered or "around" in lowered or "lagbhag" in lowered or "करीब" in text
+        return out
+
+    candidates: list[tuple[float, int, int]] = []
+    for am in AMOUNT_RE.finditer(text):
+        raw = next((g for g in am.groups() if g), None)
+        if not raw:
+            continue
         try:
             val = float(raw.replace(",", ""))
-            if 100 <= val <= 100_000_000:
-                out["amount"] = val
-                out["approximate"] = "aas paas" in lowered or "around" in lowered or "lagbhag" in lowered
         except ValueError:
-            pass
+            continue
+        if 100 <= val <= 100_000_000:
+            candidates.append((val, am.start(), am.end()))
+    # Also catch bare 3–4 digit amounts without currency (common in Hinglish STT).
+    for am in re.finditer(r"(?<![A-Za-z0-9@.])([0-9]{3,7})(?![A-Za-z0-9@])", text):
+        try:
+            val = float(am.group(1))
+        except ValueError:
+            continue
+        if 100 <= val <= 100_000_000:
+            candidates.append((val, am.start(), am.end()))
+
+    if candidates:
+        # Deduplicate overlapping matches keeping highest-scoring span per value+position.
+        best = max(candidates, key=lambda c: (_window_score(text, c[1], c[2]), c[1]))
+        out["amount"] = best[0]
+        out["approximate"] = "aas paas" in lowered or "around" in lowered or "lagbhag" in lowered
     return out
 
 
@@ -319,6 +382,11 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
         patch["financial_loss.amount_max"] = amt["amount_max"]
         patch["financial_loss.occurred"] = True
         patch["financial_loss.approximate"] = True
+    count = parse_transaction_count(t)
+    if count is not None:
+        patch["financial_loss.transaction_count"] = count
+        if re.search(r"paisa|paise|money|amount|rakam|रकम|पैसा|पैसे|debit|deduct", t, re.I):
+            patch.setdefault("financial_loss.occurred", True)
     if NO_LOSS_RE.search(t) and "amount" not in amt:
         patch["financial_loss.occurred"] = False
     elif LOSS_RE.search(t) and "financial_loss.occurred" not in patch:
@@ -354,12 +422,29 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
             patch["incident.fraud_category"] = FraudType.CARD_FRAUD
 
     for key, label in PLATFORMS.items():
-        if key in lowered:
+        if key in lowered or key in t:
             patch["transaction.payment_platform"] = label
-            patch["transaction.method"] = "UPI"
-            if fraud == FraudType.UNKNOWN:
-                patch["incident.fraud_category"] = FraudType.UPI_FRAUD
+            # Shopping platforms are not UPI by default — often phishing after order.
+            if label in {"Amazon", "Flipkart"}:
+                patch.setdefault("incident.fraud_category", FraudType.PHISHING)
+                patch.setdefault("suspect.claimed_organization", label)
+                patch.setdefault("incident.how_contacted", "website")
+            else:
+                patch["transaction.method"] = "UPI"
+                if fraud == FraudType.UNKNOWN:
+                    patch["incident.fraud_category"] = FraudType.UPI_FRAUD
             break
+
+    # OTP / SMS / message press narratives.
+    if ("otp" in lowered or "ओटीपी" in t) and ("link" in lowered or "लिंक" in t):
+        patch.setdefault("incident.fraud_category", FraudType.PHISHING)
+        patch.setdefault(
+            "incident.how_contacted",
+            "SMS" if any(w in lowered or w in t for w in ("sms", "message", "मैसेज", "मेसेज")) else "website",
+        )
+    if any(w in lowered or w in t for w in ("message dabaya", "message daba", "मैसेज दब", "mesej dab", "link dabaya")):
+        patch.setdefault("incident.how_contacted", "SMS")
+        patch.setdefault("incident.fraud_category", FraudType.PHISHING)
 
     if any(h in lowered or h in t for h in UPI_HINTS) or "upi" in lowered:
         patch["transaction.method"] = "UPI"
@@ -417,7 +502,7 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
     if (len(t) > 8 and not is_greeting(t)) or LOSS_RE.search(t):
         patch["incident.description"] = t
 
-    return patch
+    return apply_financial_semantics(patch, {}, transcript=text)
 
 
 def _affected_person(lowered: str, original: str) -> str | None:
@@ -500,6 +585,9 @@ def bind_last_question(text: str, last_field: str | None, patch: dict[str, Any])
             patch["financial_loss.amount"] = float(int(digits))
             patch["financial_loss.occurred"] = True
             patch["financial_loss.currency"] = "INR"
+        count = parse_transaction_count(text)
+        if count is not None:
+            patch["financial_loss.transaction_count"] = count
     elif last_field == "victim.name":
         name = parse_name(text) or (text.strip().strip(".।") if 1 < len(text.strip()) < 40 else None)
         if name and not re.search(r"\d{6,}", name):
@@ -507,11 +595,19 @@ def bind_last_question(text: str, last_field: str | None, patch: dict[str, Any])
     elif last_field == "suspect.phone":
         if UNKNOWN_RE.search(text) or is_denial(text) or "नहीं" in text or "kuch nahi" in lowered or "कुछ नहीं" in text:
             patch["suspect.phone"] = None
-            # presence via not_available is handled by ask skip; mark a note
             patch.setdefault("evidence.notes", [])
     elif last_field == "story.link_clicked":
         if is_affirmative(text) or any(w in lowered or w in text for w in ("click", "दबाया", "dabaya")):
             patch.setdefault("incident.how_contacted", "website")
+    # Count-only follow-up ("do baar") after an amount was discussed.
+    if is_count_only_utterance(text) or (
+        parse_transaction_count(text)
+        and "financial_loss.amount" not in patch
+        and last_field in {"financial_loss.amount", "financial_loss.occurred"}
+    ):
+        count = parse_transaction_count(text)
+        if count is not None:
+            patch["financial_loss.transaction_count"] = count
     return patch
 
 
@@ -547,20 +643,35 @@ async def extract_grievance_information(
     last_field: str | None = None,
     recent_messages: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
+    from app.agent.language_agent import language_agent
+    from app.agent.understanding import (
+        critic_financial_patch,
+        merge_semantic_over_heuristic,
+        needs_semantic_brain,
+        semantic_understand,
+        SituationModel,
+    )
+    from app.config import get_settings
+
+    settings = get_settings()
+    mode = (settings.language_agent_mode or "agentic").strip().lower()
+    if mode == "llm_first":
+        mode = "agentic"
+
     heuristic = heuristic_extract(transcript, call_started_at)
     heuristic = bind_last_question(transcript, last_field, heuristic)
-    # If answering a non-amount slot, never overwrite a previously committed amount
-    # unless the user is explicitly correcting (nahi/actually/galat in text).
     if last_field and last_field != "financial_loss.amount":
         current_amt = current_public.get("financial_loss", {}).get("amount")
         if current_amt is not None and "financial_loss.amount" in heuristic:
             if heuristic["financial_loss.amount"] != current_amt:
-                correction_cues = re.search(r"(nahi|actually|galat|wrong|change|सही नहीं|गलत|शायद|darhsal)", transcript, re.I)
+                correction_cues = re.search(
+                    r"(nahi|actually|galat|wrong|change|सही नहीं|गलत|शायद|darhsal)", transcript, re.I
+                )
                 if not correction_cues:
                     heuristic.pop("financial_loss.amount", None)
                     heuristic.pop("financial_loss.approximate", None)
                     heuristic.pop("financial_loss.currency", None)
-    # Build recent context string from last few messages for LLM reference resolution
+
     recent_context = ""
     if recent_messages:
         lines = []
@@ -568,21 +679,93 @@ async def extract_grievance_information(
             role = "Customer" if m["role"] == "user" else "Agent"
             lines.append(f"{role}: {m['content']}")
         recent_context = "\n".join(lines)
+
+    semantic_model: SituationModel | None = None
+    lang_result = None
+
+    # --- Agentic / LLM-first language understanding ---
+    if mode in {"agentic", "llm_first"} and settings.llm_configured and not is_greeting(transcript):
+        lang_result = await language_agent.understand(
+            transcript,
+            current_public,
+            recent_context=recent_context,
+            last_field=last_field,
+            run_critic=True,
+        )
+        if lang_result.patch:
+            semantic_model = SituationModel(
+                situation_summary=lang_result.situation_summary,
+                confidence=lang_result.confidence,
+                patch=lang_result.patch,
+                raw=lang_result.raw,
+                tool_trace=[
+                    {
+                        "source": "language_agent",
+                        "understanding_ms": lang_result.understanding_ms,
+                        "critic_ms": lang_result.critic_ms,
+                        "critic": lang_result.critic.status if lang_result.critic else None,
+                        "intent": lang_result.intent.value,
+                        "recommended_action": lang_result.recommended_action,
+                    }
+                ],
+            )
+
+    # Optional legacy semantic path (hybrid) if agentic returned nothing useful.
+    if semantic_model is None and mode == "hybrid" and needs_semantic_brain(transcript, last_field):
+        if not is_greeting(transcript):
+            semantic_model = await semantic_understand(
+                transcript,
+                current_public,
+                recent_context=recent_context,
+                last_field=last_field,
+            )
+
     llm: dict[str, Any] = {}
-    if not is_greeting(transcript):
+    if mode not in {"agentic", "llm_first"} and not is_greeting(transcript):
         text_len = len(transcript.strip())
         long_enough = text_len > 24
-        # Short Devanagari/Hinglish slot answers often fail the >24 gate (e.g. 23-char loss phrase).
         slot_needs_help = bool(last_field) and text_len > 4 and last_field not in heuristic
         if last_field == "financial_loss.occurred" and "financial_loss.occurred" not in heuristic and text_len > 4:
             slot_needs_help = True
-        if long_enough or slot_needs_help:
+        if (long_enough or slot_needs_help) and not (semantic_model and semantic_model.patch):
             llm = await llm_extract(transcript, current_public, call_started_at, recent_context=recent_context)
-    merged = dict(heuristic)
-    for k, v in llm.items():
-        if v in (None, "", [], {}):
-            continue
-        if k in merged and merged[k] not in (None, "", [], {}, False):
-            continue
-        merged[k] = v
+
+    if semantic_model and semantic_model.patch:
+        # LLM meaning wins on language keys; heuristic only fills empty gaps / offline.
+        if mode in {"agentic", "llm_first"}:
+            merged = dict(semantic_model.patch)
+            for k, v in heuristic.items():
+                if k.startswith("_"):
+                    continue
+                if k not in merged or merged[k] in (None, "", [], {}, False):
+                    merged[k] = v
+        else:
+            merged = merge_semantic_over_heuristic(
+                heuristic,
+                semantic_model,
+                force_financial=needs_semantic_brain(transcript, last_field),
+            )
+            for k, v in llm.items():
+                if v in (None, "", [], {}):
+                    continue
+                if k not in merged or merged[k] in (None, "", [], {}, False):
+                    merged[k] = v
+    else:
+        merged = dict(heuristic)
+        for k, v in llm.items():
+            if v in (None, "", [], {}):
+                continue
+            if k in merged and merged[k] not in (None, "", [], {}, False):
+                if k == "financial_loss.amount" and needs_semantic_brain(transcript, last_field):
+                    merged[k] = v
+                    continue
+                continue
+            merged[k] = v
+
+    merged = await critic_financial_patch(transcript, merged)
+    merged = apply_financial_semantics(merged, current_public, transcript=transcript)
+    if semantic_model and semantic_model.situation_summary:
+        merged["_situation_summary"] = semantic_model.situation_summary
+    if semantic_model and semantic_model.tool_trace:
+        merged["_tool_trace"] = semantic_model.tool_trace
     return merged

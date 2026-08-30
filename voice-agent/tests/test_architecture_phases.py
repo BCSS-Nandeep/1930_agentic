@@ -109,12 +109,18 @@ async def test_fast_repeat(agent, session):
 
 
 def test_route_fast_intent_yes_in_confirm(session):
+    """In heuristic mode, haan is a fast affirm; agentic defers to LanguageAgent."""
+    from app.config import get_settings
+
     session.awaiting_confirmation = True
     session.greeted = True
     session.phase = ConversationPhase.CONFIRMATION
     res = route_fast_intent("haan", session)
-    assert res.intent == FastIntent.AFFIRM
-    assert res.skip_llm_extract
+    if get_settings().is_agentic_language:
+        assert res.intent == FastIntent.NONE
+    else:
+        assert res.intent == FastIntent.AFFIRM
+        assert res.skip_llm_extract
 
 
 # --- Phase 5: LLM schema ---

@@ -9,9 +9,11 @@ from app.agent.question_engine import is_grievance_complete
 
 CONFIRM_RE = re.compile(
     r"(haan|han|yes|yeah|yep|sahi|theek|correct|confirm|okay|\bok\b|bilkul|\bji\b|"
-    r"हाँ|हां|जी|सही|बिल्कुल|ठीक|एकदम)",
+    r"हाँ|हां|जी|सही|बिल्कुल|ठीक|एकदम|"
+    r"sahi\s*hai|theek\s*hai|haan\s*hai|haaji)",
     re.I,
 )
+_BARE_HAI = re.compile(r"^\s*(hai|है)\s*[.!।]?\s*$", re.I)
 DENY_RE = re.compile(
     r"(nahi|galat|wrong|not correct|\bno\b|नहीं|गलत|change karo|change करो)",
     re.I,
@@ -19,9 +21,14 @@ DENY_RE = re.compile(
 
 
 def is_affirmative(text: str) -> bool:
-    if DENY_RE.search(text) and not CONFIRM_RE.search(text):
+    t = (text or "").strip()
+    if not t:
         return False
-    return bool(CONFIRM_RE.search(text))
+    if DENY_RE.search(t) and not CONFIRM_RE.search(t) and not _BARE_HAI.match(t):
+        return False
+    if _BARE_HAI.match(t):
+        return True
+    return bool(CONFIRM_RE.search(t))
 
 
 def is_denial(text: str) -> bool:
@@ -38,8 +45,21 @@ def is_correction_request(text: str) -> bool:
 def spoken_summary(grievance: Grievance) -> str:
     g = grievance
     amount = g.financial_loss.amount
+    count = int(g.financial_loss.transaction_count or 1)
+    per = g.financial_loss.amount_per_transaction
+    legs = g.financial_loss.debit_legs or []
     if amount is None and g.financial_loss.amount_min is not None:
         amt = f"lagbhag {g.financial_loss.amount_min:,.0f} se {g.financial_loss.amount_max:,.0f} rupaye"
+    elif len(legs) >= 2 and amount is not None:
+        from app.agent.finance import _format_leg_hi
+
+        joined = " aur ".join(_format_leg_hi(float(l["amount"]), int(l["count"])) for l in legs)
+        amt = f"{joined} (total ₹{amount:,.0f})"
+    elif amount is not None and count >= 2 and per is not None:
+        approx = "lagbhag " if g.financial_loss.approximate else ""
+        amt = f"{approx}₹{per:,.0f} do baar (total ₹{amount:,.0f})" if count == 2 else (
+            f"{approx}₹{per:,.0f}, {count} baar (total ₹{amount:,.0f})"
+        )
     elif amount is not None:
         approx = "lagbhag " if g.financial_loss.approximate else ""
         amt = f"{approx}₹{amount:,.0f}"
