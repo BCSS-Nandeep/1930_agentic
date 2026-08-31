@@ -80,7 +80,7 @@ def _completed_fields(state: ConversationState) -> list[str]:
 
 
 def build_context(state: ConversationState, current_input: str = "") -> AgentContext:
-    missing = get_missing_required_fields(state.grievance)
+    missing = get_missing_required_fields(state.grievance, state.ask_counts)
     recent = state.messages[-RECENT_TURN_LIMIT:]
     case = state.grievance.dump_public()
     # Strip bulky narrative from LLM case view if huge
@@ -100,7 +100,7 @@ def build_context(state: ConversationState, current_input: str = "") -> AgentCon
         case_data=case,
         last_response=state.last_agent_reply or (state.messages[-1]["content"] if state.messages else ""),
         conversation_summary=state.conversation_summary,
-        complete=is_grievance_complete(state.grievance),
+        complete=is_grievance_complete(state.grievance, state.ask_counts),
         last_question_field=state.last_question_field,
         language=state.language,
     )

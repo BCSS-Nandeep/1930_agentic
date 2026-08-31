@@ -251,3 +251,45 @@ def test_prefers_loss_amount_over_product_price():
 def test_chala_gaye_sets_loss_occurred():
     patch = heuristic_extract("हाय मेरा पैसा चला गए", "2026-08-25T00:00:00+00:00")
     assert patch.get("financial_loss.occurred") is True
+
+
+def test_bank_account_phrase_sets_method():
+    from app.agent.extraction import bind_last_question, parse_method
+
+    assert parse_method("मेरा बैंक अकाउंट से") == "bank account"
+    patch = bind_last_question("मेरा बैंक अकाउंट से", "transaction.method", {})
+    assert patch.get("transaction.method") == "bank account"
+
+
+def test_utr_spaced_digits_not_amount():
+    from app.agent.finance import parse_utr_reference, protect_utr_from_amount_patch
+
+    text = "mera UTR 5462 348 481 hai"
+    utr = parse_utr_reference(text)
+    assert utr == "5462348481"
+    patch = heuristic_extract(text, "2026-08-25T00:00:00+00:00")
+    assert patch.get("transaction.utr") == "5462348481"
+    assert patch.get("financial_loss.amount") is None
+    cleaned = protect_utr_from_amount_patch(text, {"financial_loss.amount": 481.0})
+    assert "financial_loss.amount" not in cleaned
+
+
+def test_slot_skip_after_max_asks():
+    from app.agent.question_engine import get_missing_required_fields
+    from app.agent.question_planner import select_slot
+    from app.agent.schema import FraudType, Grievance
+
+    g = Grievance()
+    g.incident.description = "UPI fraud call"
+    g.incident.fraud_category = FraudType.UPI_FRAUD
+    g.financial_loss.occurred = True
+    g.financial_loss.amount = 50000.0
+    assert "transaction.method" in get_missing_required_fields(g)
+    assert "transaction.method" not in get_missing_required_fields(g, {"transaction.method": 2})
+    next_field = select_slot(g, set(), "transaction.method", {"transaction.method": 2})
+    assert next_field != "transaction.method"
+
+
+def test_nlg_rejects_casual_slang():
+    assert validate_nlg_response("Arre bhai, samajh gaya.", None) is False
+    assert validate_nlg_response("Ji, main samajh sakta hoon.", None) is True

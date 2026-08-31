@@ -94,7 +94,7 @@ def infer_phase(state: ConversationState) -> ConversationPhase:
     if state.awaiting_correction:
         return ConversationPhase.CLARIFICATION
     g = state.grievance
-    if is_grievance_complete(g):
+    if is_grievance_complete(g, state.ask_counts):
         return ConversationPhase.CONFIRMATION
     if g.financial_loss.occurred is None and not state.narrative.money_mentioned:
         return ConversationPhase.DISCOVERY

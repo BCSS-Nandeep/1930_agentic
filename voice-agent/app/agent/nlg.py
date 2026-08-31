@@ -16,6 +16,7 @@ from app.llm.prompts import NLG_CONTEXTUAL_SYSTEM
 from app.monitoring.logging import log_event
 
 _AMOUNT_TOKEN_RE = re.compile(r"₹\s*([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*(?:rupaye|rupees|rs\.?)\b", re.I)
+_CASUAL_SLANG_RE = re.compile(r"\b(arre\s+bhai|yaar|bhaiya|dude|bro)\b", re.I)
 
 
 @dataclass
@@ -154,6 +155,8 @@ def _parse_spoken_amounts(text: str) -> list[float]:
 
 def validate_nlg_response(text: str, facts: dict[str, Any] | None) -> bool:
     """Reject NLG that invents or contradicts trusted financial amounts."""
+    if _CASUAL_SLANG_RE.search(text or ""):
+        return False
     if not facts:
         return True
     trusted: set[float] = set()
@@ -369,8 +372,9 @@ async def maybe_rephrase(
     }
     task = (
         f"TRUSTED RESPONSE CONTEXT: {json.dumps(payload, ensure_ascii=False)}\n\n"
-        "Speak like a human 1930 helpline officer on a phone call.\n"
-        "1) First short sentence: acknowledge what the customer JUST said, using ONLY "
+        "Speak like a professional, empathetic 1930 helpline officer on a phone call.\n"
+        "Use polite formal Hinglish — never slang like 'Arre bhai' or 'yaar'.\n"
+        "1) First short sentence: acknowledge what the customer JUST said with empathy, using ONLY "
         "trusted_story_facts / trusted_financial_facts / situation_summary "
         "(e.g. Amazon, OTP/link, amount, yesterday) — do NOT ignore their story.\n"
         "2) Second short sentence: ask ONLY for must_ask_field, naturally "

@@ -57,7 +57,7 @@ def _looks_incomplete_fragment(text: str) -> bool:
     # Short payment-method / channel answers are complete ("UPI से", "card").
     if re.search(
         r"\b(upi|neft|imps|rtgs|card|debit|credit|cash|gpay|phonepe|paytm|bhim|"
-        r"net\s*banking|wallet)\b",
+        r"net\s*banking|wallet|bank|account|बैंक|अकाउंट|खात)\b",
         t,
         re.I,
     ):

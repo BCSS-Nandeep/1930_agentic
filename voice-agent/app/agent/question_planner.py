@@ -135,7 +135,8 @@ def select_slot(
         candidates.append(spec)
     if not candidates:
         return None
-    if last_field:
+    # Do not re-pick the same slot immediately after one failed attempt.
+    if last_field and counts.get(last_field, 0) < 1:
         for spec in candidates:
             if spec.key == last_field:
                 return spec.key
@@ -217,7 +218,7 @@ def plan_next(state: ConversationState) -> ConversationDecision:
             next_phase=ConversationPhase.COMPLETION,
         )
 
-    if state.phase == ConversationPhase.CONFIRMATION or is_grievance_complete(g):
+    if state.phase == ConversationPhase.CONFIRMATION or is_grievance_complete(g, state.ask_counts):
         decision = ConversationDecision(
             ConversationAction.CONFIRM_INFORMATION,
             "confirm",
@@ -251,7 +252,7 @@ def plan_next(state: ConversationState) -> ConversationDecision:
         ConversationAction.ASK_NEXT_QUESTION,
         field,
         _t(field, lang),
-        f"missing {field}; remaining={get_missing_required_fields(g)}; phase={state.phase.value}",
+        f"missing {field}; remaining={get_missing_required_fields(g, state.ask_counts)}; phase={state.phase.value}",
         next_phase=next_phase,
     )
     return _guard_decision(state, decision)

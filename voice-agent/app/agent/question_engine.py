@@ -149,6 +149,16 @@ SPECS: tuple[FieldSpec, ...] = (
 )
 
 
+# Max times to ask the same required slot before skipping to the next priority field.
+MAX_SLOT_ASKS = 2
+
+
+def _slot_exhausted(key: str, ask_counts: dict[str, int] | None) -> bool:
+    if not ask_counts:
+        return False
+    return ask_counts.get(key, 0) >= MAX_SLOT_ASKS
+
+
 def _get(grievance: Grievance, key: str):
     obj: object = grievance
     for part in key.split("."):
@@ -191,12 +201,17 @@ def _applies(spec: FieldSpec, grievance: Grievance) -> bool:
     return True
 
 
-def get_missing_required_fields(grievance: Grievance) -> list[str]:
+def get_missing_required_fields(
+    grievance: Grievance,
+    ask_counts: dict[str, int] | None = None,
+) -> list[str]:
     missing: list[str] = []
     for spec in SPECS:
         if spec.optional:
             continue
         if not _applies(spec, grievance):
+            continue
+        if _slot_exhausted(spec.key, ask_counts):
             continue
         if spec.key == "incident.description" and _field_present(grievance, spec):
             continue
@@ -205,14 +220,17 @@ def get_missing_required_fields(grievance: Grievance) -> list[str]:
     return missing
 
 
-def is_grievance_complete(grievance: Grievance) -> bool:
+def is_grievance_complete(
+    grievance: Grievance,
+    ask_counts: dict[str, int] | None = None,
+) -> bool:
     if grievance.incident.fraud_category == FraudType.UNKNOWN:
         return False
     if not grievance.incident.description:
         return False
     if grievance.financial_loss.occurred is None:
         return False
-    if get_missing_required_fields(grievance):
+    if get_missing_required_fields(grievance, ask_counts):
         return False
     return True
 

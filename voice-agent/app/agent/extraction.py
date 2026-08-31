@@ -7,7 +7,15 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from app.agent.finance import apply_financial_semantics, is_count_only_utterance, parse_transaction_count
+from app.agent.finance import (
+    amount_in_utr_context,
+    apply_financial_semantics,
+    is_count_only_utterance,
+    mask_utr_regions_for_amount_parse,
+    parse_transaction_count,
+    parse_utr_reference,
+    protect_utr_from_amount_patch,
+)
 from app.agent.schema import FraudType
 from app.config import get_settings
 from app.llm.client import complete_json
@@ -49,6 +57,13 @@ IBANK_HINTS = ("net banking", "internet banking", "netbanking")
 BANK_XFER = (
     "neft", "imps", "rtgs", "bank transfer", "account transfer",
     "बैंक ट्रांसफर", "बैंक ट्रान्सफर",
+)
+BANK_ACCOUNT_HINTS = (
+    "bank account", "bank ac", "bank a/c", "savings account", "current account",
+    "mera bank", "mere account", "from my account", "from account",
+    "bank se", "account se", "through bank", "via bank",
+    "बैंक अकाउंट", "बैंक खात", "बैंक खाता", "बैंक से", "अकाउंट से", "खाते से",
+    "मेरा बैंक", "मेरे अकाउंट", "मेरा अकाउंट", "मेरे खाते",
 )
 
 BANKS = (
@@ -118,7 +133,10 @@ HAZAAR_RE = re.compile(
     r"पचास|पच्चीस|चालीस|बीस|दस)\s*(hazaar|hazar|thousand|हजार)",
     re.I,
 )
-UTR_RE = re.compile(r"\b(?:utr|txn|transaction(?:\s*id)?|ref(?:erence)?)[:\s#-]*([A-Za-z0-9]{8,22})\b", re.I)
+UTR_RE = re.compile(
+    r"\b(?:utr|utar|txn|transaction(?:\s*id)?|ref(?:erence)?)[:\s#-]*([A-Za-z0-9\s-]{8,30})\b",
+    re.I,
+)
 UPI_ID_RE = re.compile(r"\b[\w.\-]{2,32}@[a-z]{2,20}\b", re.I)
 PHONE_RE = re.compile(r"\b(?:\+91[-\s]?)?[6-9]\d{9}\b")
 URL_RE = re.compile(r"https?://[^\s]+|www\.[^\s]+", re.I)
@@ -170,10 +188,18 @@ def parse_method(text: str) -> str | None:
         return "UPI"
     if any(h in t or h in text for h in BANK_XFER):
         return "bank transfer"
+    if any(h in t or h in text for h in BANK_ACCOUNT_HINTS):
+        return "bank account"
     if any(h in t or h in text for h in CARD_HINTS):
         return "card"
     if any(h in t for h in IBANK_HINTS):
         return "net banking"
+    # Generic channel answers: "mera bank account se", "bank se paisa gaya"
+    if (
+        any(w in t or w in text for w in ("bank", "account", "खात", "अकाउंट", "बैंक"))
+        and any(w in t or w in text for w in ("se", "से", "from", "through", "via", "nikal", "निकल", "gaya", "गया", "kata", "कट"))
+    ):
+        return "bank account"
     return None
 
 
@@ -284,7 +310,8 @@ def _parse_amount(text: str) -> dict[str, Any]:
         return out
 
     candidates: list[tuple[float, int, int]] = []
-    for am in AMOUNT_RE.finditer(text):
+    amount_text = mask_utr_regions_for_amount_parse(text)
+    for am in AMOUNT_RE.finditer(amount_text):
         raw = next((g for g in am.groups() if g), None)
         if not raw:
             continue
@@ -295,7 +322,7 @@ def _parse_amount(text: str) -> dict[str, Any]:
         if 100 <= val <= 100_000_000:
             candidates.append((val, am.start(), am.end()))
     # Also catch bare 3–4 digit amounts without currency (common in Hinglish STT).
-    for am in re.finditer(r"(?<![A-Za-z0-9@.])([0-9]{3,7})(?![A-Za-z0-9@])", text):
+    for am in re.finditer(r"(?<![A-Za-z0-9@.])([0-9]{3,7})(?![A-Za-z0-9@])", amount_text):
         try:
             val = float(am.group(1))
         except ValueError:
@@ -305,7 +332,11 @@ def _parse_amount(text: str) -> dict[str, Any]:
 
     if candidates:
         # Deduplicate overlapping matches keeping highest-scoring span per value+position.
-        best = max(candidates, key=lambda c: (_window_score(text, c[1], c[2]), c[1]))
+        filtered = [
+            c for c in candidates if not amount_in_utr_context(text, c[1], c[2])
+        ]
+        pool = filtered or candidates
+        best = max(pool, key=lambda c: (_window_score(text, c[1], c[2]), c[1]))
         out["amount"] = best[0]
         out["approximate"] = "aas paas" in lowered or "around" in lowered or "lagbhag" in lowered
     return out
@@ -371,7 +402,7 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
     if fraud != FraudType.UNKNOWN:
         patch["incident.fraud_category"] = fraud
 
-    amt = _parse_amount(t)
+    amt = _parse_amount(mask_utr_regions_for_amount_parse(t))
     if "amount" in amt:
         patch["financial_loss.amount"] = amt["amount"]
         patch["financial_loss.occurred"] = True
@@ -418,6 +449,8 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
             patch["incident.fraud_category"] = FraudType.UPI_FRAUD
         if method == "bank transfer" and "incident.fraud_category" not in patch:
             patch["incident.fraud_category"] = FraudType.BANK_TRANSFER
+        if method == "bank account" and "incident.fraud_category" not in patch:
+            patch.setdefault("incident.fraud_category", FraudType.BANK_TRANSFER)
         if method == "card" and "incident.fraud_category" not in patch:
             patch["incident.fraud_category"] = FraudType.CARD_FRAUD
 
@@ -451,16 +484,25 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
         if "incident.fraud_category" not in patch:
             patch["incident.fraud_category"] = FraudType.UPI_FRAUD
 
-    utr = UTR_RE.search(t)
-    if utr:
-        patch["transaction.utr"] = utr.group(1)
-        patch["transaction.transaction_id"] = utr.group(1)
-    elif UNKNOWN_RE.search(t) and any(w in lowered for w in ("utr", "transaction id", "txn", "id")):
-        patch["transaction.utr_unknown"] = True
-    elif any(w in lowered for w in ("sms mein", "sms me", "message mein", "pass hai", "available hai", "sms में")) and any(
-        w in lowered for w in ("utr", "transaction", "id", "haan", "hai")
-    ):
-        patch["transaction.utr_available"] = True
+    utr_val = parse_utr_reference(t)
+    if utr_val:
+        patch["transaction.utr"] = utr_val
+        patch["transaction.transaction_id"] = utr_val
+    else:
+        utr = UTR_RE.search(t)
+        if utr:
+            raw = re.sub(r"[\s-]+", "", utr.group(1))
+            if len(raw) >= 8:
+                patch["transaction.utr"] = raw[:22]
+                patch["transaction.transaction_id"] = raw[:22]
+        elif UNKNOWN_RE.search(t) and any(w in lowered for w in ("utr", "utar", "transaction id", "txn", "id", "उतर")):
+            patch["transaction.utr_unknown"] = True
+        elif any(w in lowered for w in ("sms mein", "sms me", "message mein", "pass hai", "available hai", "sms में")) and any(
+            w in lowered for w in ("utr", "utar", "transaction", "id", "haan", "hai", "उतर")
+        ):
+            patch["transaction.utr_available"] = True
+
+    patch = protect_utr_from_amount_patch(t, patch)
 
     upi = UPI_ID_RE.search(t)
     if upi:
@@ -577,8 +619,11 @@ def bind_last_question(text: str, last_field: str | None, patch: dict[str, Any])
             patch["transaction.method"] = m
             if m == "UPI":
                 patch.setdefault("incident.fraud_category", FraudType.UPI_FRAUD)
-            elif m == "bank transfer":
+            elif m in {"bank transfer", "bank account"}:
                 patch.setdefault("incident.fraud_category", FraudType.BANK_TRANSFER)
+        elif len(text.strip()) >= 4:
+            # Accept generic channel wording rather than re-asking indefinitely.
+            patch["transaction.method"] = text.strip()[:64]
     elif last_field == "financial_loss.amount" and "financial_loss.amount" not in patch:
         digits = re.sub(r"[^\d]", "", text)
         if digits.isdigit() and 100 <= int(digits) <= 100_000_000:

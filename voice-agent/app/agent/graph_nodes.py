@@ -568,7 +568,7 @@ async def node_check(payload: TurnPayload) -> TurnPayload:
 
     if financial_confirm_needed(state.grievance.financial_loss):
         payload.route = "amount_confirm"
-        debug["missing_fields"] = get_missing_required_fields(state.grievance)
+        debug["missing_fields"] = get_missing_required_fields(state.grievance, state.ask_counts)
         return payload
 
     duplicate = last_field is not None and last_field in state.asked_questions
@@ -585,13 +585,15 @@ async def node_check(payload: TurnPayload) -> TurnPayload:
         tr.next_phase = bag["next_phase"]
 
     payload.decision = decision
-    debug["missing_fields"] = get_missing_required_fields(state.grievance)
+    debug["missing_fields"] = get_missing_required_fields(state.grievance, state.ask_counts)
     debug["duplicate_slot"] = duplicate
 
     if decision.action == ConversationAction.CALL_TOOL and decision.tool_name:
         payload.route = "call_tool"
         return payload
-    if decision.action == ConversationAction.CONFIRM_INFORMATION or is_grievance_complete(state.grievance):
+    if decision.action == ConversationAction.CONFIRM_INFORMATION or is_grievance_complete(
+        state.grievance, state.ask_counts
+    ):
         payload.route = "confirm_speak"
         return payload
     payload.route = "plan_speak"
@@ -685,7 +687,7 @@ async def node_confirm_speak(payload: TurnPayload) -> TurnPayload:
         extracted=patch,
         state_update=updates,
         fraud_type=state.grievance.incident.fraud_category.value,
-        missing_critical=get_missing_required_fields(state.grievance),
+        missing_critical=get_missing_required_fields(state.grievance, state.ask_counts),
         last_questions=state.last_agent_questions[-3:],
         duplicate=duplicate,
         decision=ConversationAction.CONFIRM_INFORMATION.value,
@@ -739,7 +741,7 @@ async def node_plan_speak(payload: TurnPayload) -> TurnPayload:
         extracted=patch,
         state_update=updates,
         fraud_type=state.grievance.incident.fraud_category.value,
-        missing_critical=get_missing_required_fields(state.grievance),
+        missing_critical=get_missing_required_fields(state.grievance, state.ask_counts),
         last_questions=state.last_agent_questions[-3:],
         duplicate=duplicate,
         decision=decision.action.value,

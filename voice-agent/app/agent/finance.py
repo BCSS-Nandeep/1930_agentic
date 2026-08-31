@@ -35,6 +35,18 @@ COUNT_ONLY_RE = re.compile(
     re.I,
 )
 
+# UTR / reference numbers — must never be parsed as loss amounts.
+UTR_CAPTURE_RE = re.compile(
+    r"(?:\butr\b|u\.?t\.?r\.?|\btxn\b|transaction(?:\s*id)?|ref(?:erence)?(?:\s*(?:number|no))?|"
+    r"उतर|utar|यूटीआर|यू\s*टी\s*आर|ट्रांजैक्शन)[:\s#,-]*([\d\s-]{6,40})",
+    re.I,
+)
+UTR_KEYWORD_RE = re.compile(
+    r"(?:\butr\b|u\.?t\.?r\.?|\btxn\b|transaction(?:\s*id)?|ref(?:erence)?(?:\s*(?:number|no))?|"
+    r"उतर|utar|यूटीआर|यू\s*टी\s*आर|ट्रांजैक्शन)",
+    re.I,
+)
+
 # "दो बार 10000" / "2 baar 5000"
 _COUNT_THEN_AMT = re.compile(
     r"(?P<count>एक|ek|दो|do|तीन|teen|चार|char|पाँच|पांच|paanch|once|twice|thrice|\d+)\s*"
@@ -176,6 +188,82 @@ def is_count_only_utterance(text: str) -> bool:
     return bool(COUNT_ONLY_RE.match((text or "").strip()))
 
 
+def parse_utr_reference(text: str) -> str | None:
+    """Extract UTR / txn reference including spaced digit groups (e.g. 5462 348 481)."""
+    t = text or ""
+    for m in UTR_CAPTURE_RE.finditer(t):
+        raw = re.sub(r"[\s-]+", "", m.group(1))
+        if len(raw) >= 8:
+            return raw[:22]
+    if UTR_KEYWORD_RE.search(t):
+        digits = re.findall(r"\d+", t)
+        joined = "".join(digits)
+        if len(joined) >= 8:
+            return joined[:22]
+    return None
+
+
+def utr_context_spans(text: str) -> list[tuple[int, int]]:
+    """Character spans where digit sequences belong to UTR, not monetary amounts."""
+    t = text or ""
+    spans: list[tuple[int, int]] = []
+    for m in UTR_CAPTURE_RE.finditer(t):
+        spans.append((m.start(), m.end()))
+    kw = UTR_KEYWORD_RE.search(t)
+    if kw and not spans:
+        spans.append((kw.start(), len(t)))
+    return spans
+
+
+def amount_in_utr_context(text: str, start: int, end: int) -> bool:
+    for us, ue in utr_context_spans(text):
+        if start >= us - 8 and end <= ue + 8:
+            return True
+    return False
+
+
+def mask_utr_regions_for_amount_parse(text: str) -> str:
+    """Replace UTR digit runs so greedy amount parsers skip them."""
+    t = text or ""
+    if not UTR_KEYWORD_RE.search(t):
+        return t
+    return UTR_CAPTURE_RE.sub(" ", t)
+
+
+def protect_utr_from_amount_patch(
+    transcript: str | None,
+    patch: dict[str, Any],
+) -> dict[str, Any]:
+    """Strip amounts that were mis-read from UTR digit groups."""
+    if not transcript:
+        return patch
+    utr = parse_utr_reference(transcript)
+    if not utr:
+        return patch
+    out = dict(patch)
+    out["transaction.utr"] = utr
+    out["transaction.transaction_id"] = utr
+    amt = out.get("financial_loss.amount")
+    if amt is None:
+        return out
+    try:
+        val = float(amt)
+    except (TypeError, ValueError):
+        return out
+    utr_digits = re.sub(r"\D", "", utr)
+    amt_digits = str(int(val)) if abs(val - int(val)) < 0.01 else str(val)
+    if val < 1000 or amt_digits in utr_digits or utr_digits.endswith(amt_digits):
+        for key in (
+            "financial_loss.amount",
+            "financial_loss.amount_per_transaction",
+            "financial_loss.total_amount",
+            "financial_loss.transaction_count",
+            "financial_loss.debit_legs",
+        ):
+            out.pop(key, None)
+    return out
+
+
 def apply_financial_semantics(
     patch: dict[str, Any],
     current_public: dict[str, Any] | None = None,
@@ -192,6 +280,8 @@ def apply_financial_semantics(
     """
     cur = (current_public or {}).get("financial_loss") or {}
     out = dict(patch)
+    if transcript:
+        out = protect_utr_from_amount_patch(transcript, out)
 
     # Ground-truth legs from transcript beat collapsed single-amount guesses.
     text_legs = parse_debit_legs(transcript) if transcript else []
@@ -322,13 +412,13 @@ def spoken_financial_confirm(grievance: Any, language: str = "hi") -> str:
         count = int(legs[0]["count"])
         if count == 2:
             return (
-                f"Samajh gaya. ₹{per:,.0f} do baar debit hua, yani total ₹{total:,.0f}. "
+                f"Ji, main samajh gaya. ₹{per:,.0f} do baar debit hua, yani total ₹{total:,.0f}. "
                 f"Kya ye sahi hai?"
             )
         return (
-            f"Samajh gaya. ₹{per:,.0f}, {count} baar debit hua, yani total ₹{total:,.0f}. "
+            f"Ji, main samajh gaya. ₹{per:,.0f}, {count} baar debit hua, yani total ₹{total:,.0f}. "
             f"Kya ye sahi hai?"
         )
 
     joined = " aur ".join(_format_leg_hi(float(l["amount"]), int(l["count"])) for l in legs)
-    return f"Samajh gaya. {joined}, yani total ₹{total:,.0f}. Kya ye sahi hai?"
+    return f"Ji, main samajh gaya. {joined}, yani total ₹{total:,.0f}. Kya ye sahi hai?"
