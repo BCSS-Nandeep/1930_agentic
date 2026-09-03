@@ -17,7 +17,11 @@ ALLOWED_ACTIONS: dict[ConversationPhase, frozenset[ConversationAction]] = {
     ConversationPhase.DISCOVERY: frozenset(
         {ConversationAction.ASK_FOLLOWUP, ConversationAction.ASK_NEXT_QUESTION}
     ),
-    ConversationPhase.CLASSIFICATION: frozenset({ConversationAction.ASK_NEXT_QUESTION}),
+    # ASK_FOLLOWUP: invite an open account when the story is still too thin to
+    # justify a slot question.
+    ConversationPhase.CLASSIFICATION: frozenset(
+        {ConversationAction.ASK_NEXT_QUESTION, ConversationAction.ASK_FOLLOWUP}
+    ),
     ConversationPhase.DETAIL_COLLECTION: frozenset(
         {ConversationAction.ASK_NEXT_QUESTION, ConversationAction.ASK_FOLLOWUP}
     ),
@@ -94,7 +98,7 @@ def infer_phase(state: ConversationState) -> ConversationPhase:
     if state.awaiting_correction:
         return ConversationPhase.CLARIFICATION
     g = state.grievance
-    if is_grievance_complete(g, state.ask_counts):
+    if is_grievance_complete(g, state.ask_counts, state.unavailable_fields):
         return ConversationPhase.CONFIRMATION
     if g.financial_loss.occurred is None and not state.narrative.money_mentioned:
         return ConversationPhase.DISCOVERY

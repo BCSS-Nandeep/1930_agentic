@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     # Keep model resident in VRAM between turns (Ollama). "-1" = forever; "30m" etc.
     ollama_keep_alive: str = "30m"
     nlg_use_llm: bool = True
+    # Qwen3 reasons before answering by default. On a live call that triples
+    # generation and overruns max_tokens (truncated JSON → parse retry → 2x cost).
+    llm_disable_thinking: bool = True
     # agentic = Qwen semantic brain (recommended). llm_first ≈ agentic. heuristic = offline only.
     language_agent_mode: str = "agentic"
     # Language brain: semantic understanding + financial critic (Hybrid B complements).

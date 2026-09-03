@@ -71,6 +71,7 @@ SPECS: tuple[FieldSpec, ...] = (
         skip_if_no_loss=True,
         optional=True,
     ),
+    # Supporting identifier: helpful for the officer, never a blocker.
     FieldSpec(
         "transaction.utr",
         4,
@@ -78,6 +79,7 @@ SPECS: tuple[FieldSpec, ...] = (
         "Do you have a UTR or transaction ID? If not, please say so.",
         types=frozenset({FraudType.UPI_FRAUD, FraudType.BANK_TRANSFER, FraudType.WALLET_FRAUD, FraudType.INTERNET_BANKING}),
         skip_if_no_loss=True,
+        optional=True,
     ),
     FieldSpec(
         "transaction.upi_id",
@@ -123,6 +125,7 @@ SPECS: tuple[FieldSpec, ...] = (
         "Unhone kis sanstha ya bank ka naam liya tha?",
         "Which organisation or bank did they claim to represent?",
         types=frozenset({FraudType.KYC_SCAM, FraudType.DIGITAL_ARREST, FraudType.IMPERSONATION, FraudType.OTP_SCAM}),
+        optional=True,
     ),
     FieldSpec(
         "transaction.payment_platform",
@@ -152,6 +155,12 @@ SPECS: tuple[FieldSpec, ...] = (
 # Max times to ask the same required slot before skipping to the next priority field.
 MAX_SLOT_ASKS = 2
 
+# Explicit contract: what a grievance genuinely needs vs what merely helps.
+# Optional details (bank, UTR, UPI id, suspect identifiers, evidence) must never
+# block completion — the officer can follow up on those later.
+REQUIRED_FIELD_KEYS: tuple[str, ...] = tuple(s.key for s in SPECS if not s.optional)
+OPTIONAL_FIELD_KEYS: tuple[str, ...] = tuple(s.key for s in SPECS if s.optional)
+
 
 def _slot_exhausted(key: str, ask_counts: dict[str, int] | None) -> bool:
     if not ask_counts:
@@ -166,7 +175,12 @@ def _get(grievance: Grievance, key: str):
     return obj
 
 
-def _field_present(grievance: Grievance, spec: FieldSpec) -> bool:
+def _field_present(grievance: Grievance, spec: FieldSpec, unavailable: set[str] | None = None) -> bool:
+    # The caller said they cannot provide it — settled, not missing.
+    if unavailable and spec.key in unavailable:
+        return True
+    if spec.key == "incident.description":
+        return bool(grievance.incident.victim_statement or grievance.incident.description)
     if spec.key == "transaction.utr":
         return bool(
             grievance.transaction.utr
@@ -204,6 +218,7 @@ def _applies(spec: FieldSpec, grievance: Grievance) -> bool:
 def get_missing_required_fields(
     grievance: Grievance,
     ask_counts: dict[str, int] | None = None,
+    unavailable: set[str] | None = None,
 ) -> list[str]:
     missing: list[str] = []
     for spec in SPECS:
@@ -213,9 +228,7 @@ def get_missing_required_fields(
             continue
         if _slot_exhausted(spec.key, ask_counts):
             continue
-        if spec.key == "incident.description" and _field_present(grievance, spec):
-            continue
-        if not _field_present(grievance, spec):
+        if not _field_present(grievance, spec, unavailable):
             missing.append(spec.key)
     return missing
 
@@ -223,25 +236,31 @@ def get_missing_required_fields(
 def is_grievance_complete(
     grievance: Grievance,
     ask_counts: dict[str, int] | None = None,
+    unavailable: set[str] | None = None,
 ) -> bool:
     if grievance.incident.fraud_category == FraudType.UNKNOWN:
         return False
-    if not grievance.incident.description:
+    if not (grievance.incident.victim_statement or grievance.incident.description):
         return False
     if grievance.financial_loss.occurred is None:
         return False
-    if get_missing_required_fields(grievance, ask_counts):
+    if get_missing_required_fields(grievance, ask_counts, unavailable):
         return False
     return True
 
 
-def select_next_question(grievance: Grievance, asked: set[str], language: str) -> tuple[str | None, str | None]:
+def select_next_question(
+    grievance: Grievance,
+    asked: set[str],
+    language: str,
+    unavailable: set[str] | None = None,
+) -> tuple[str | None, str | None]:
     """Return (field_key, question) or (None, None) if ready to confirm."""
     candidates: list[FieldSpec] = []
     for spec in SPECS:
         if not _applies(spec, grievance):
             continue
-        if _field_present(grievance, spec):
+        if _field_present(grievance, spec, unavailable):
             continue
         if spec.key in asked:
             continue

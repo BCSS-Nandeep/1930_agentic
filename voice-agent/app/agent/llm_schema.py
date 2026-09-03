@@ -8,8 +8,10 @@ from typing import Any
 ALLOWED_EXTRACTION_KEYS = frozenset(
     {
         "incident.description",
+        "incident.victim_statement",
         "incident.fraud_category",
         "incident.date",
+        "incident.discovered_date",
         "incident.time",
         "incident.how_contacted",
         "incident.affected_person",
@@ -124,6 +126,17 @@ def validate_llm_extraction(data: Any) -> dict[str, Any]:
             continue
         if key in {"transaction.utr_unknown", "transaction.utr_available", "financial_loss.approximate"}:
             out[key] = bool(value)
+            continue
+        # A model may answer "kal" instead of a date — resolve it or drop it, so a
+        # relative word is never stored as if it were a date.
+        if key in {"incident.date", "incident.discovered_date"}:
+            from app.agent.timeref import local_today, resolve_date_hint
+
+            iso, approx = resolve_date_hint(str(value), local_today())
+            if not iso:
+                continue
+            out[key] = iso
+            out[f"{key}_approximate"] = approx
             continue
         if isinstance(value, (str, int, float, bool, list)):
             if isinstance(value, str) and len(value) > 2000:

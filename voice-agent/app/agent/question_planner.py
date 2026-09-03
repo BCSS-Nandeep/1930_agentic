@@ -19,40 +19,54 @@ from app.conversation.session import ConversationState
 FOLLOWUP_WEBSITE = "story.website_aftermath"
 FOLLOWUP_AFTER_CLICK = "story.after_click"
 FOLLOWUP_LINK_CLICK = "story.link_clicked"
+FOLLOWUP_OPEN_ACCOUNT = "story.open_account"
 
 TEMPLATES_HI = {
     FOLLOWUP_WEBSITE: "Us website par jaane ke baad kya hua?",
     FOLLOWUP_AFTER_CLICK: "Theek hai. Link par click karne ke baad aapke saath kya hua?",
     FOLLOWUP_LINK_CLICK: "Theek hai. Kya aapne us link par click kiya tha?",
+    FOLLOWUP_OPEN_ACCOUNT: (
+        "Thoda vistaar se batayein — kya hua tha, kitne paise gaye aur kaise gaye?"
+    ),
     "incident.description": "Kripya apne shabdon mein batayein aapke saath kya hua.",
     "incident.fraud_category": "Ye kis tarah ki dhokhadhadi lagi — UPI, card, phishing, KYC, investment, ya kuch aur?",
     "financial_loss.occurred": "Kya koi paisa gaya, ya sirf koshish hui thi?",
-    "incident.date": "Yeh ghatna ya transaction kab hua, ya aapko kab pata chala?",
+    "incident.date": "Ye kab hua tha — aaj, kal, ya usse pehle?",
     "financial_loss.amount": "Lagbhag kitni rakaam gayi, rupaye mein?",
     "transaction.method": "Paise kaise gaye — UPI, bank transfer, card, ya kuch aur?",
-    "transaction.bank": "Kaun sa bank ya payment app tha?",
-    "transaction.utr": "Kya aapke paas us transaction ka UTR ya transaction ID hai?",
-    "transaction.upi_id": "Agar yaad ho to jis UPI ID par paise gaye wo bata sakte hain?",
+    "transaction.bank": (
+        "Agar aapko bank ya payment app ka naam yaad ho to bata dijiye, "
+        "nahi to koi baat nahi."
+    ),
+    "transaction.utr": (
+        "Agar aapke paas us transaction ka message ya UTR/transaction ID ho to bata dijiye — "
+        "na ho to bhi chalega."
+    ),
+    "transaction.upi_id": "Agar yaad ho to jis UPI ID par paise gaye wo bata sakte hain.",
     "incident.how_contacted": "Aapse kaise contact hua — call, SMS, WhatsApp, email, ya website?",
-    "suspect.website": "Koi website, link, ya app ka naam yaad hai?",
-    "suspect.claimed_organization": "Unhone kis sanstha ya bank ka naam liya tha?",
-    "transaction.payment_platform": "Payment ya investment kis platform ya app par hua?",
+    "suspect.website": "Koi website, link, ya app ka naam yaad ho to bata dijiye.",
+    "suspect.claimed_organization": "Unhone kis sanstha ya bank ka naam liya tha, agar yaad ho?",
+    "transaction.payment_platform": "Payment ya investment kis platform ya app par hua tha?",
     "suspect.phone": "Agar unka phone number ho to bata sakte hain, nahi to koi baat nahi.",
-    "victim.name": "Grievance record ke liye aapka naam le sakta hoon?",
+    "victim.name": "Record ke liye aapka naam le sakta hoon?",
 }
 
 TEMPLATES_EN = {
     FOLLOWUP_WEBSITE: "What happened after you went to that website?",
     FOLLOWUP_AFTER_CLICK: "Okay. What happened after you clicked the link?",
     FOLLOWUP_LINK_CLICK: "Did you click that link?",
+    FOLLOWUP_OPEN_ACCOUNT: "Please tell me a little more — what happened, how much went, and how?",
     "incident.description": "In your own words, what happened?",
     "incident.fraud_category": "What kind of incident was this — UPI, card, phishing, KYC, investment, or something else?",
     "financial_loss.occurred": "Was any money lost, or was it only an attempt?",
     "incident.date": "When did this happen, or when did you notice it?",
     "financial_loss.amount": "Approximately how much money was involved?",
     "transaction.method": "How was the money sent — UPI, bank transfer, card, or something else?",
-    "transaction.bank": "Which bank or payment app was used?",
-    "transaction.utr": "Do you have a UTR or transaction ID for that payment?",
+    "transaction.bank": "If you remember the bank or payment app, please tell me — otherwise that is fine.",
+    "transaction.utr": (
+        "If you have the transaction message or a UTR/transaction ID, please share it — "
+        "it is fine if you do not."
+    ),
     "transaction.upi_id": "If you remember, what UPI ID was the money sent to?",
     "incident.how_contacted": "How were you contacted — call, SMS, WhatsApp, email, or a website?",
     "suspect.website": "Do you remember any website, link, or app name?",
@@ -114,18 +128,45 @@ def plan_discovery_followup(state: ConversationState) -> ConversationDecision | 
     return None
 
 
+MIN_STORY_CHARS = 30
+
+
+def plan_open_narrative(state: ConversationState) -> ConversationDecision | None:
+    """Invite the caller to tell the story before running any slot question.
+
+    A three-word opener ("mera paisa gaya") is not a story. Asking for one
+    database field at that point is what makes intake feel like a form.
+    """
+    if _already_asked(state, FOLLOWUP_OPEN_ACCOUNT):
+        return None
+    g = state.grievance
+    if g.financial_loss.amount is not None or g.transaction.method:
+        return None
+    story = (g.incident.victim_statement or "").strip()
+    if len(story) >= MIN_STORY_CHARS:
+        return None
+    return ConversationDecision(
+        ConversationAction.ASK_FOLLOWUP,
+        FOLLOWUP_OPEN_ACCOUNT,
+        _t(FOLLOWUP_OPEN_ACCOUNT, state.language),
+        "story too thin for slot questions; invite an open account",
+        next_phase=ConversationPhase.DISCOVERY,
+    )
+
+
 def select_slot(
     grievance: Grievance,
     asked: set[str],
     last_field: str | None,
     ask_counts: dict[str, int] | None = None,
+    unavailable: set[str] | None = None,
 ) -> str | None:
     counts = ask_counts or {}
     candidates = []
     for spec in SPECS:
         if not _applies(spec, grievance):
             continue
-        if _field_present(grievance, spec):
+        if _field_present(grievance, spec, unavailable):
             continue
         n = counts.get(spec.key, 0)
         if spec.optional and n >= 1:
@@ -145,7 +186,7 @@ def select_slot(
 
 
 def _phase_for_field(field: str | None, state: ConversationState) -> ConversationPhase:
-    if field in {FOLLOWUP_WEBSITE, FOLLOWUP_LINK_CLICK, FOLLOWUP_AFTER_CLICK}:
+    if field in {FOLLOWUP_WEBSITE, FOLLOWUP_LINK_CLICK, FOLLOWUP_AFTER_CLICK, FOLLOWUP_OPEN_ACCOUNT}:
         return ConversationPhase.DISCOVERY
     if field == "incident.fraud_category":
         return ConversationPhase.CLASSIFICATION
@@ -185,7 +226,13 @@ def _guard_decision(state: ConversationState, decision: ConversationDecision) ->
             "already complete",
             next_phase=ConversationPhase.COMPLETION,
         )
-    field = select_slot(state.grievance, state.asked_questions, state.last_question_field, state.ask_counts)
+    field = select_slot(
+        state.grievance,
+        state.asked_questions,
+        state.last_question_field,
+        state.ask_counts,
+        state.unavailable_fields,
+    )
     if field:
         return ConversationDecision(
             ConversationAction.ASK_NEXT_QUESTION,
@@ -218,7 +265,9 @@ def plan_next(state: ConversationState) -> ConversationDecision:
             next_phase=ConversationPhase.COMPLETION,
         )
 
-    if state.phase == ConversationPhase.CONFIRMATION or is_grievance_complete(g, state.ask_counts):
+    if state.phase == ConversationPhase.CONFIRMATION or is_grievance_complete(
+        g, state.ask_counts, state.unavailable_fields
+    ):
         decision = ConversationDecision(
             ConversationAction.CONFIRM_INFORMATION,
             "confirm",
@@ -228,12 +277,22 @@ def plan_next(state: ConversationState) -> ConversationDecision:
         )
         return _guard_decision(state, decision)
 
-    if state.phase == ConversationPhase.DISCOVERY:
-        follow = plan_discovery_followup(state)
+    if state.phase in {ConversationPhase.DISCOVERY, ConversationPhase.CLASSIFICATION}:
+        follow = None
+        if state.phase == ConversationPhase.DISCOVERY:
+            follow = plan_discovery_followup(state)
+        if follow is None:
+            follow = plan_open_narrative(state)
         if follow is not None:
             return _guard_decision(state, follow)
 
-    field = select_slot(g, state.asked_questions, state.last_question_field, state.ask_counts)
+    field = select_slot(
+        g,
+        state.asked_questions,
+        state.last_question_field,
+        state.ask_counts,
+        state.unavailable_fields,
+    )
     if field is None:
         decision = ConversationDecision(
             ConversationAction.CONFIRM_INFORMATION,
@@ -248,11 +307,12 @@ def plan_next(state: ConversationState) -> ConversationDecision:
     if state.phase == ConversationPhase.CLASSIFICATION and field != "incident.fraud_category":
         next_phase = ConversationPhase.DETAIL_COLLECTION
 
+    remaining = get_missing_required_fields(g, state.ask_counts, state.unavailable_fields)
     decision = ConversationDecision(
         ConversationAction.ASK_NEXT_QUESTION,
         field,
         _t(field, lang),
-        f"missing {field}; remaining={get_missing_required_fields(g, state.ask_counts)}; phase={state.phase.value}",
+        f"missing {field}; remaining={remaining}; phase={state.phase.value}",
         next_phase=next_phase,
     )
     return _guard_decision(state, decision)

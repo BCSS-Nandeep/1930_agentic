@@ -48,12 +48,17 @@ class Victim(BaseModel):
 
 class Incident(BaseModel):
     fraud_category: FraudType = FraudType.UNKNOWN
-    date: str | None = None
+    date: str | None = None  # when the money actually left / the fraud happened
+    discovered_date: str | None = None  # when the victim noticed or was informed
     time: str | None = None
+    # Clean structured description, generated from confirmed facts at filing time.
     description: str | None = None
+    # The caller's own words, de-duplicated — never a concatenation of every fragment.
+    victim_statement: str | None = None
     how_contacted: str | None = None
     affected_person: str | None = None
     date_approximate: bool = False
+    discovered_date_approximate: bool = False
     time_approximate: bool = False
 
 
@@ -145,8 +150,10 @@ class Grievance(BaseModel):
             },
             "incident": {
                 "date": self.incident.date,
+                "discovered_date": self.incident.discovered_date,
                 "time": self.incident.time,
                 "description": self.incident.description,
+                "victim_statement": self.incident.victim_statement,
                 "how_contacted": self.incident.how_contacted,
                 "affected_person": self.incident.affected_person,
             },

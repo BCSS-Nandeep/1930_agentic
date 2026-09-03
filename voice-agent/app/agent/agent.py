@@ -51,8 +51,12 @@ def _looks_incomplete_fragment(text: str) -> bool:
     if is_affirmative(t) or is_denial(t) or is_correction_request(t):
         return False
     from app.agent.finance import is_count_only_utterance, parse_transaction_count
+    from app.agent.timeref import has_relative_date
 
     if is_count_only_utterance(t) or parse_transaction_count(t):
+        return False
+    # Short date answers are complete ("kal hua", "आज", "parson").
+    if has_relative_date(t):
         return False
     # Short payment-method / channel answers are complete ("UPI से", "card").
     if re.search(
@@ -267,6 +271,11 @@ class GrievanceAgent:
             log_event("AGENT", "finalized_duplicate", call_id=str(state.call_id), ticket_id=g.ticket_id)
             return _emit(state, msg, done=True, debug=debug)
 
+        from app.agent.case_summary import build_case_description
+
+        # Filed description is composed from facts; the caller's own words stay
+        # in incident.victim_statement.
+        g.incident.description = build_case_description(g)
         g.ai_summary = officer_summary(g)
         g.priority_recommendation, g.priority_reason = _priority(g)
         g.confirmed = True

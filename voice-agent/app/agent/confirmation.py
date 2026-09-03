@@ -43,41 +43,14 @@ def is_correction_request(text: str) -> bool:
 
 
 def spoken_summary(grievance: Grievance) -> str:
-    g = grievance
-    amount = g.financial_loss.amount
-    count = int(g.financial_loss.transaction_count or 1)
-    per = g.financial_loss.amount_per_transaction
-    legs = g.financial_loss.debit_legs or []
-    if amount is None and g.financial_loss.amount_min is not None:
-        amt = f"lagbhag {g.financial_loss.amount_min:,.0f} se {g.financial_loss.amount_max:,.0f} rupaye"
-    elif len(legs) >= 2 and amount is not None:
-        from app.agent.finance import _format_leg_hi
+    """Natural read-back of what was collected. Unknown facts are left unsaid."""
+    from app.agent.case_summary import natural_summary
+    from app.agent.timeref import local_today
 
-        joined = " aur ".join(_format_leg_hi(float(l["amount"]), int(l["count"])) for l in legs)
-        amt = f"{joined} (total ₹{amount:,.0f})"
-    elif amount is not None and count >= 2 and per is not None:
-        approx = "lagbhag " if g.financial_loss.approximate else ""
-        amt = f"{approx}₹{per:,.0f} do baar (total ₹{amount:,.0f})" if count == 2 else (
-            f"{approx}₹{per:,.0f}, {count} baar (total ₹{amount:,.0f})"
-        )
-    elif amount is not None:
-        approx = "lagbhag " if g.financial_loss.approximate else ""
-        amt = f"{approx}₹{amount:,.0f}"
-    else:
-        amt = "amount specified nahi"
-    bank = g.transaction.bank or g.transaction.payment_platform or "bank/app specified nahi"
-    method = g.transaction.method or "method specified nahi"
-    when = " ".join(x for x in (g.incident.date, g.incident.time) if x) or "samay specified nahi"
-    cat = g.incident.fraud_category.value.replace("_", " ").title()
-    if not g.language.startswith("en"):
-        return (
-        f"Main aapki jankari ek baar sankshep mein confirm kar leta hoon. Ye {cat} ki grievance hai. "
-        f"{bank} se {method} ke through {amt} ka mamla hai, jo {when} hua. "
-        f"Kya ye sahi hai?"
-        )
-    return (
-        f"Let me confirm. This is a {cat} report involving {amt} via {method} "
-        f"at {bank}, around {when}. Is that correct?"
+    return natural_summary(
+        grievance,
+        grievance.language,
+        today=local_today(grievance.call_started_at),
     )
 
 
@@ -94,7 +67,9 @@ def officer_summary(grievance: Grievance) -> str:
         bits.append(f"Method: {g.transaction.method}.")
     if g.incident.date or g.incident.time:
         bits.append(f"When: {g.incident.date or ''} {g.incident.time or ''}".strip() + ".")
-    if g.incident.description:
+    if g.incident.discovered_date:
+        bits.append(f"Victim noticed it on: {g.incident.discovered_date}.")
+    if g.incident.victim_statement or g.incident.description:
         bits.append("Victim narrative recorded.")
     if g.transaction.utr or g.transaction.transaction_id:
         bits.append("Transaction reference was provided.")

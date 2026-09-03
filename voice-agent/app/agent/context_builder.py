@@ -60,8 +60,12 @@ def _completed_fields(state: ConversationState) -> list[str]:
     incident = g.get("incident") or {}
     loss = g.get("financial_loss") or {}
     txn = g.get("transaction") or {}
-    if incident.get("description"):
+    if incident.get("description") or incident.get("victim_statement"):
         out.append("incident.description")
+    if incident.get("date"):
+        out.append("incident.date")
+    if incident.get("discovered_date"):
+        out.append("incident.discovered_date")
     if incident.get("fraud_category") and incident.get("fraud_category") != "UNKNOWN":
         out.append("incident.fraud_category")
     if loss.get("occurred") is not None:
@@ -80,7 +84,7 @@ def _completed_fields(state: ConversationState) -> list[str]:
 
 
 def build_context(state: ConversationState, current_input: str = "") -> AgentContext:
-    missing = get_missing_required_fields(state.grievance, state.ask_counts)
+    missing = get_missing_required_fields(state.grievance, state.ask_counts, state.unavailable_fields)
     recent = state.messages[-RECENT_TURN_LIMIT:]
     case = state.grievance.dump_public()
     # Strip bulky narrative from LLM case view if huge
@@ -100,7 +104,7 @@ def build_context(state: ConversationState, current_input: str = "") -> AgentCon
         case_data=case,
         last_response=state.last_agent_reply or (state.messages[-1]["content"] if state.messages else ""),
         conversation_summary=state.conversation_summary,
-        complete=is_grievance_complete(state.grievance, state.ask_counts),
+        complete=is_grievance_complete(state.grievance, state.ask_counts, state.unavailable_fields),
         last_question_field=state.last_question_field,
         language=state.language,
     )

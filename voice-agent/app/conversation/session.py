@@ -22,6 +22,10 @@ class ConversationState:
     messages: list[dict[str, str]] = field(default_factory=list)
     asked_questions: set[str] = field(default_factory=set)
     confirmed_fields: set[str] = field(default_factory=set)
+    # Fields the caller has explicitly said they cannot provide — never re-asked.
+    unavailable_fields: set[str] = field(default_factory=set)
+    # Facts already spoken back to the caller, so acknowledgements do not repeat.
+    acknowledged_facts: set[str] = field(default_factory=set)
     greeted: bool = False
     awaiting_confirmation: bool = False
     awaiting_correction: bool = False
@@ -93,6 +97,7 @@ class SessionStore:
             "awaiting_confirmation": st.awaiting_confirmation,
             "phase": st.phase.value,
             "asked_questions": sorted(st.asked_questions),
+            "unavailable_fields": sorted(st.unavailable_fields),
             "facts": st.facts.dump(),
             "grievance": st.grievance.dump_public(),
             "turns": len(st.messages),

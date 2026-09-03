@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.agent.finance import (
@@ -17,6 +16,7 @@ from app.agent.finance import (
     protect_utr_from_amount_patch,
 )
 from app.agent.schema import FraudType
+from app.agent.timeref import LOCAL_TZ_NAME, local_today, resolve_dates
 from app.config import get_settings
 from app.llm.client import complete_json
 from app.llm.prompts import EXTRACTION_SYSTEM
@@ -142,9 +142,29 @@ PHONE_RE = re.compile(r"\b(?:\+91[-\s]?)?[6-9]\d{9}\b")
 URL_RE = re.compile(r"https?://[^\s]+|www\.[^\s]+", re.I)
 
 UNKNOWN_RE = re.compile(
-    r"(nahi pata|nahi hai|don't know|do not know|unknown|no idea|not sure|yaad nahi|नहीं पता|याद नहीं)",
+    r"(nahi pata|pata nahi|nahi hai|nahi h\b|mere paas nahi|paas nahi hai|"
+    r"don't know|do not know|dont have|don't have|unknown|no idea|not sure|"
+    r"yaad nahi|nahi milega|"
+    r"नहीं पता|पता नहीं|याद नहीं|नहीं मालूम|मालूम नहीं|नहीं है|मेरे पास नहीं)",
     re.I,
 )
+
+# Field the caller is talking about when they say "I don't have/know it".
+_FIELD_MENTION_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "transaction.utr",
+        re.compile(r"(utr|utar|transaction\s*id|txn|reference\s*(no|number)?|उतर|ट्रांजैक्शन|रेफरेंस)", re.I),
+    ),
+    ("transaction.upi_id", re.compile(r"(upi\s*(id|address)|यूपीआई\s*आईडी)", re.I)),
+    ("transaction.bank", re.compile(r"(bank|बैंक|branch|ब्रांच)", re.I)),
+    ("transaction.payment_platform", re.compile(r"(platform|app\b|ऐप|एप)", re.I)),
+    ("suspect.phone", re.compile(r"(phone|mobile|number|नंबर|फोन|मोबाइल)", re.I)),
+    ("suspect.website", re.compile(r"(website|link|url|वेबसाइट|लिंक)", re.I)),
+    ("incident.date", re.compile(r"(date|tarikh|तारीख|din|दिन|kab|कब)", re.I)),
+    ("victim.name", re.compile(r"(naam|नाम|name)", re.I)),
+)
+
+
 NO_LOSS_RE = re.compile(
     r"(paise nahi|nahi bheje|no money|not transferred|sirf koshish|only attempt|nahi diye|पैसे नहीं|नहीं भेजे)",
     re.I,
@@ -180,6 +200,27 @@ def _norm(text: str) -> str:
 
 def is_greeting(text: str) -> bool:
     return bool(GREETING_RE.match(_norm(text)))
+
+
+def detect_unavailable(text: str, last_field: str | None, patch: dict[str, Any]) -> list[str]:
+    """Fields the caller explicitly says they cannot provide.
+
+    Marking them means the planner stops asking instead of looping on a detail
+    the victim has already declined.
+    """
+    if not UNKNOWN_RE.search(text or ""):
+        return []
+    if len(text.strip()) > 120:
+        return []
+
+    fields: list[str] = []
+    for key, pattern in _FIELD_MENTION_RES:
+        if pattern.search(text) and patch.get(key) in (None, "", []):
+            fields.append(key)
+    # A bare "pata nahi" answers whatever was just asked.
+    if not fields and last_field and patch.get(last_field) in (None, "", []):
+        fields.append(last_field)
+    return fields
 
 
 def parse_method(text: str) -> str | None:
@@ -343,39 +384,35 @@ def _parse_amount(text: str) -> dict[str, Any]:
 
 
 def _parse_when(text: str, call_started_at: str) -> dict[str, Any]:
+    """Resolve relative dates against the caller's LOCAL date.
+
+    Keeps the incident date and the discovery date apart: "kal paisa gaya aur aaj
+    pata chala" yields date=yesterday and discovered_date=today.
+    """
     out: dict[str, Any] = {}
     lowered = text.lower()
-    try:
-        started = datetime.fromisoformat(call_started_at.replace("Z", "+00:00"))
-    except ValueError:
-        started = datetime.now(timezone.utc)
-    today = started.date()
-    if any(w in lowered for w in ("aaj subah", "this morning", "aaj morning")):
-        out["date"] = today.isoformat()
-        out["time"] = "morning approximately"
-        out["time_approximate"] = True
-    elif any(w in lowered for w in ("aaj shaam", "this evening")):
-        out["date"] = today.isoformat()
-        out["time"] = "evening approximately"
-        out["time_approximate"] = True
-    elif any(w in lowered for w in ("kal raat", "last night", "kal raat ko")):
-        out["date"] = (today - timedelta(days=1)).isoformat()
+    today = local_today(call_started_at)
+
+    reading = resolve_dates(text, today)
+    if reading.incident_date:
+        out["date"] = reading.incident_date
+        out["date_approximate"] = reading.incident_approximate
+    if reading.discovered_date:
+        out["discovered_date"] = reading.discovered_date
+        out["discovered_date_approximate"] = reading.discovered_approximate
+
+    if reading.night:
         out["time"] = "night approximately"
         out["time_approximate"] = True
-        out["date_approximate"] = False
-    elif any(w in lowered for w in ("yesterday", "kal ", "kal,", " kal")) or lowered.strip() in {"kal", "yesterday"}:
-        out["date"] = (today - timedelta(days=1)).isoformat()
-    elif any(w in lowered or w in text for w in ("aaj", "today", "just now", "abhi", "aaj hi", "आज", "आज ही", "आज सुबह")):
-        out["date"] = today.isoformat()
-        if any(w in lowered or w in text for w in ("just now", "abhi", "abhi abhi", "गायब")):
-            out["time"] = "recent / just now"
-            out["time_approximate"] = True
-    elif any(w in lowered for w in ("pichle hafte", "last week", "hafte")):
-        out["date"] = f"approximately {(today - timedelta(days=7)).isoformat()} (last week)"
-        out["date_approximate"] = True
-    elif any(w in lowered for w in ("do din pehle", "two days ago")):
-        out["date"] = (today - timedelta(days=2)).isoformat()
-        out["date_approximate"] = True
+    elif any(w in lowered or w in text for w in ("aaj subah", "this morning", "aaj morning", "आज सुबह")):
+        out["time"] = "morning approximately"
+        out["time_approximate"] = True
+    elif any(w in lowered or w in text for w in ("aaj shaam", "this evening", "आज शाम")):
+        out["time"] = "evening approximately"
+        out["time_approximate"] = True
+    elif any(w in lowered or w in text for w in ("just now", "abhi abhi", "अभी अभी")):
+        out["time"] = "recent / just now"
+        out["time_approximate"] = True
 
     time_m = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(baje|pm|am|o'clock|बजे)", lowered)
     if time_m:
@@ -427,6 +464,9 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
     if "date" in when:
         patch["incident.date"] = when["date"]
         patch["incident.date_approximate"] = when.get("date_approximate", False)
+    if "discovered_date" in when:
+        patch["incident.discovered_date"] = when["discovered_date"]
+        patch["incident.discovered_date_approximate"] = when.get("discovered_date_approximate", False)
     if "time" in when:
         patch["incident.time"] = when["time"]
         patch["incident.time_approximate"] = when.get("time_approximate", False)
@@ -541,8 +581,10 @@ def heuristic_extract(text: str, call_started_at: str) -> dict[str, Any]:
     if name:
         patch["victim.name"] = name
 
+    # The caller's own words are kept verbatim as a statement; the filed
+    # description is generated from facts (see app.agent.case_summary).
     if (len(t) > 8 and not is_greeting(t)) or LOSS_RE.search(t):
-        patch["incident.description"] = t
+        patch["incident.victim_statement"] = t
 
     return apply_financial_semantics(patch, {}, transcript=text)
 
@@ -659,13 +701,20 @@ def bind_last_question(text: str, last_field: str | None, patch: dict[str, Any])
 async def llm_extract(text: str, current: dict[str, Any], call_started_at: str, recent_context: str = "") -> dict[str, Any]:
     if not get_settings().llm_configured:
         return {}
+    today = local_today(call_started_at)
     payload: dict[str, Any] = {
         "transcript": text,
         "call_started_at": call_started_at,
+        "current_date": today.isoformat(),
+        "timezone": LOCAL_TZ_NAME,
         "current_known": current,
         "instruction": (
             "Extract only facts stated by the victim. Use null if unknown. "
-            "Never invent UTR, amounts, names. Relative dates vs call_started_at. "
+            "Never invent UTR, amounts, names. Resolve relative dates against current_date "
+            "in timezone: aaj/today = current_date, kal/yesterday = current_date minus 1 day, "
+            "parson = current_date minus 2 days. "
+            "incident.date is when the money left; incident.discovered_date is when the victim "
+            "noticed or was told. Never put the discovery date in incident.date. "
             "If the victim references something from earlier conversation (e.g. 'same amount', "
             "'wahi', 'jo bataya'), resolve using recent_context and current_known. "
             "Return JSON with dotted keys like financial_loss.amount."
@@ -809,6 +858,9 @@ async def extract_grievance_information(
 
     merged = await critic_financial_patch(transcript, merged)
     merged = apply_financial_semantics(merged, current_public, transcript=transcript)
+    unavailable = detect_unavailable(transcript, last_field, merged)
+    if unavailable:
+        merged["_unavailable"] = unavailable
     if semantic_model and semantic_model.situation_summary:
         merged["_situation_summary"] = semantic_model.situation_summary
     if semantic_model and semantic_model.tool_trace:

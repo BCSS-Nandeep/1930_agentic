@@ -223,6 +223,15 @@ def acknowledge_from(state: ConversationState, patch: dict) -> str:
         or "financial_loss.amount_min" in patch
         or "financial_loss.transaction_count" in patch
     )
+    # The patch carries known totals forward every turn. Only acknowledge an
+    # amount the caller has not already heard back, or the agent sounds like a
+    # loop ("Samajh gaya, ₹50,000" on every reply).
+    if amount_touched:
+        token = f"amount:{g.financial_loss.amount}:{g.financial_loss.transaction_count}"
+        if token in state.acknowledged_facts:
+            amount_touched = False
+        else:
+            state.acknowledged_facts.add(token)
     if state.last_question_field == "financial_loss.amount" and not amount_touched:
         if "financial_loss.transaction_count" not in patch:
             return ""
@@ -262,7 +271,8 @@ def acknowledge_from(state: ConversationState, patch: dict) -> str:
             bits.append("(lagbhag usi din)")
         return (bits[0] if len(bits) == 1 else bits[0]) + "."
 
-    if patch.get("financial_loss.occurred") is True:
+    if patch.get("financial_loss.occurred") is True and "loss" not in state.acknowledged_facts:
+        state.acknowledged_facts.add("loss")
         who = n.affected_person
         if who and who not in {"self", "victim"}:
             if lang_en:

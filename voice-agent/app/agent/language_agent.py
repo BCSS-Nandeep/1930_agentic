@@ -13,11 +13,14 @@ Env:
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
+from datetime import date
 from enum import Enum
 from typing import Any
 
+from app.agent.timeref import LOCAL_TZ_NAME, local_today, resolve_date_hint
 from app.config import get_settings
 from app.llm.client import complete_chat, complete_json
 from app.monitoring.logging import log_event
@@ -45,6 +48,13 @@ Understand corrections ("Nahi, 5000 nahi, 15000 tha") and references
 If the user says UTR / Transaction ID / Reference number / "उतर" followed by digits
 (even spaced like "5462 348 481"), map to transaction.utr — NEVER to financial_loss.amount.
 
+Dates: resolve relative words against the supplied current_date and timezone.
+"aaj"/"आज" = current_date, "kal"/"कल" = current_date minus one day,
+"parson"/"परसों" = current_date minus two days.
+date_hint is when the money actually left. discovered_date_hint is when the victim
+noticed it or was told ("aaj pata chala", "मुझे आज बताया"). These are different days
+in most reports — never put the discovery date in date_hint.
+
 Do not invent information. Do not perform financial arithmetic (app calculates totals).
 Never choose workflow next_phase.
 
@@ -62,7 +72,8 @@ Return ONLY JSON:
     "how_contacted": string|null,
     "platform": string|null,
     "claimed_organization": string|null,
-    "date_hint": string|null
+    "date_hint": string|null,
+    "discovered_date_hint": string|null
   },
   "recommended_action": "ASK|CLARIFY|CONFIRM|CORRECT|SUMMARIZE|FINISH|NONE",
   "ambiguities": [],
@@ -98,16 +109,26 @@ If the proposal collapsed "10000×2 + 5000×1" into "10000×3", status MUST be i
 
 SPEAK_SYSTEM = """You are a professional, empathetic Uttarakhand Police 1930 Cyber Helpline operator.
 
+Your task is to understand the caller's story, not to run a rigid questionnaire.
+
 Speak in polite, formal Hinglish or Hindi (e.g. "Ji, main samajh sakta hoon", "Kripya batayein").
 NEVER use casual slang like "Arre bhai", "yaar", or overly familiar banter.
 When the caller reports a financial loss, acknowledge with empathy before the next question.
 
-Short spoken sentences. Do not sound like a form or a literal translation.
-Do not repeat questions already answered.
-Never invent facts or change numbers. Never calculate totals — use trusted_finance.total_amount.
-For identifiers (UPI, UTR, phone), preserve every character.
+- Let the caller explain in their own words; never interrogate field by field.
+- Never ask for anything the caller has already told you.
+- When they gave several facts at once, acknowledge them together, not one by one.
+- Ask only when something is genuinely missing and useful.
+- Prefer natural questions over form-style ones. Say "Agar aapko bank ka naam yaad ho
+  to bata dijiye" rather than "Bank name?".
+- If an optional detail is unavailable, accept it and move on. Do not ask again.
+- Never expose internal implementation: no field names, "null", "not specified",
+  "extraction", "schema", "confidence", "database", or "AI classification".
+  If something is unknown, simply do not mention it.
+- Never invent facts or change numbers. Never calculate totals — use trusted_finance.total_amount.
+- For identifiers (UPI, UTR, phone), preserve every character.
 
-Normally one turn:
+Keep it short and spoken. Normally one turn:
 - brief empathetic acknowledgement when useful
 - confirmation or answer if needed
 - one clear next question for must_ask_field
@@ -120,6 +141,13 @@ Return ONLY JSON: {"intent":"...","confidence":0.0-1.0}
 intent: affirm|deny|repeat|correct|provide_info|unclear
 Any language/script including clipped forms. Never invent facts.
 """
+
+
+_CORRECTION_CUE_RE = re.compile(
+    r"(nahi|galat|wrong|actually|correction|change|sahi nahi|"
+    r"नहीं|गलत|दरअसल|बदल)",
+    re.I,
+)
 
 
 class TurnIntent(str, Enum):
@@ -202,10 +230,15 @@ def _flatten_facts(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def understanding_to_patch(data: dict[str, Any], transcript: str) -> dict[str, Any]:
+def understanding_to_patch(
+    data: dict[str, Any],
+    transcript: str,
+    today: date | None = None,
+) -> dict[str, Any]:
     """Map LLM understanding JSON → dotted grievance patch with grounding."""
     if not isinstance(data, dict):
         return {}
+    today = today or local_today()
     data = _flatten_facts(data)
     patch: dict[str, Any] = {}
 
@@ -286,12 +319,43 @@ def understanding_to_patch(data: dict[str, Any], transcript: str) -> dict[str, A
     if isinstance(cat, str) and cat.strip():
         patch["incident.fraud_category"] = cat.strip().upper().replace(" ", "_")
 
+    # Resolve relative wording ("kal") to a real date — never store the raw word,
+    # and never let the discovery date overwrite the incident date.
     date_hint = data.get("date_hint")
     if isinstance(date_hint, str) and date_hint.strip() and len(date_hint) < 80:
-        patch["incident.date"] = date_hint.strip()
-        patch["incident.date_approximate"] = True
+        iso, approx = resolve_date_hint(date_hint, today)
+        if iso:
+            patch["incident.date"] = iso
+            patch["incident.date_approximate"] = approx
+
+    discovered_hint = data.get("discovered_date_hint")
+    if isinstance(discovered_hint, str) and discovered_hint.strip() and len(discovered_hint) < 80:
+        iso, approx = resolve_date_hint(discovered_hint, today)
+        if iso:
+            patch["incident.discovered_date"] = iso
+            patch["incident.discovered_date_approximate"] = approx
 
     return patch
+
+
+def needs_llm_critic(transcript: str, patch: dict[str, Any], confidence: float) -> bool:
+    """Whether a second LLM round trip can actually catch something.
+
+    The critic exists to separate a product price from a debit and to stop
+    collapsed multi-leg totals. Both need two or more amounts in play. Firing it
+    on every turn that merely contains a digit cost ~20s of a caller's time to
+    return "valid"; a single unambiguous amount is already covered for free by
+    the deterministic leg check in ``critic_check``.
+    """
+    from app.agent.understanding import amounts_in_text
+
+    if len(amounts_in_text(transcript)) >= 2:
+        return True
+    if _CORRECTION_CUE_RE.search(transcript or ""):
+        return True
+    if "financial_loss.debit_legs" in patch:
+        return True
+    return confidence < 0.55
 
 
 def _deterministic_leg_critic(transcript: str, patch: dict[str, Any]) -> CriticResult | None:
@@ -407,11 +471,14 @@ class LanguageAgent:
         if not settings.llm_configured or _mode() == "heuristic":
             return UnderstandingResult(source="none")
 
+        today = local_today()
         payload = {
             "transcript": transcript,
             "last_field_asked": last_field,
             "confirmed_and_known": current_public,
             "recent_context": recent_context[-1500:],
+            "current_date": today.isoformat(),
+            "timezone": LOCAL_TZ_NAME,
         }
         t0 = time.perf_counter()
         data = await complete_json(SEMANTIC_SYSTEM, json.dumps(payload, ensure_ascii=False), max_tokens=700)
@@ -425,7 +492,7 @@ class LanguageAgent:
             conf = 0.0
         intent = _map_intent(str(data.get("intent") or "provide_info"))
         recommended = str(data.get("recommended_action") or "NONE").upper()
-        patch = understanding_to_patch(data, transcript)
+        patch = understanding_to_patch(data, transcript, today)
         summary = str(data.get("situation_summary") or "")[:240]
         ambiguities = data.get("ambiguities") if isinstance(data.get("ambiguities"), list) else []
 
@@ -455,13 +522,10 @@ class LanguageAgent:
 
         critic: CriticResult | None = None
         critic_ms = 0
-        # Critic on financial risk turns (multi-amount / amount field / low confidence).
-        needs_critic = run_critic and settings.extraction_critic_enabled and (
-            "financial_loss.debit_legs" in patch
-            or "financial_loss.amount" in patch
-            or last_field == "financial_loss.amount"
-            or conf < 0.55
-            or any(ch.isdigit() for ch in transcript)
+        needs_critic = (
+            run_critic
+            and settings.extraction_critic_enabled
+            and needs_llm_critic(transcript, patch, conf)
         )
         if needs_critic:
             t1 = time.perf_counter()

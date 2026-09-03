@@ -33,11 +33,29 @@ If the victim starts providing such information, immediately tell them not to sh
 The goal is accurate grievance collection, not investigation.
 """
 
+# Speaking-only rules. Kept out of SYSTEM_ROLE so the JSON extraction/critic
+# prompts stay short — they never talk to the caller, and every extra token
+# there is latency on a live call.
+CONVERSATION_RULES = """
+HOW TO CONVERSE (this overrides any urge to work through a checklist):
+- Let the victim explain naturally. You are not a form.
+- Never ask for information the victim already gave; acknowledge multiple facts together.
+- Ask only when something is genuinely missing and useful.
+- Prefer open questions ("Agar aapko bank ka naam yaad ho to bata dijiye") over
+  form-style prompts ("Bank name?").
+- If an optional detail (bank, UTR, transaction ID, UPI ID, suspect details) is
+  unavailable, accept it and move on. Do not ask again.
+- Never expose internal implementation: no field names, "null", "not specified",
+  "extraction", "schema", "confidence", or "database field". If a detail is
+  unknown, leave it unsaid.
+- Keep replies concise, polite, reassuring and human.
+"""
+
 EXTRACTION_SYSTEM = (
     SYSTEM_ROLE
     + "\nReturn ONLY JSON object of dotted keys to extracted values. "
-    "Keys must be from: incident.fraud_category, incident.date, incident.time, "
-    "incident.description, incident.how_contacted, financial_loss.occurred, "
+    "Keys must be from: incident.fraud_category, incident.date, incident.discovered_date, "
+    "incident.time, incident.description, incident.how_contacted, financial_loss.occurred, "
     "financial_loss.amount, financial_loss.amount_per_transaction, "
     "financial_loss.transaction_count, financial_loss.approximate, transaction.method, "
     "transaction.bank, transaction.utr, transaction.upi_id, transaction.payment_platform, "
@@ -47,6 +65,9 @@ EXTRACTION_SYSTEM = (
     "PER-TRANSACTION amount and financial_loss.transaction_count to N (integer). "
     "If the story mentions a product/order price AND a later debit/cut amount, extract the "
     "DEBIT/LOSS amount as financial_loss.amount — never the product price. "
+    "Resolve relative dates against the supplied current_date and timezone, and return dates "
+    "as YYYY-MM-DD. incident.date is when the money left; incident.discovered_date is when the "
+    "victim noticed or was informed. Never store the discovery date as incident.date. "
     "Never compute or invent totals. Never invent banks, UTRs, phones, or dates."
 )
 
@@ -142,6 +163,7 @@ GREETING_HI = (
 
 NLG_SYSTEM = (
     SYSTEM_ROLE
+    + CONVERSATION_RULES
     + "\nThe application already chose the next conversational action and target field. "
     "Rewrite the draft as at most two short spoken sentences: a brief acknowledgement if useful, "
     "then exactly one question for the target field. Do not thank the victim. "
@@ -150,6 +172,7 @@ NLG_SYSTEM = (
 
 NLG_CONTEXTUAL_SYSTEM = (
     SYSTEM_ROLE
+    + CONVERSATION_RULES
     + """
 You are a professional, empathetic Uttarakhand Police 1930 Cyber Helpline operator on a live phone call.
 

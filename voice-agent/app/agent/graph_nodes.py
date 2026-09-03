@@ -30,7 +30,7 @@ from app.agent.safety import INJECTION_REFUSAL_HI, contains_secret, is_injection
 from app.agent.schema import CompletionStatus
 from app.agent.state import ConversationPhase, TurnDebug
 from app.agent.tools.executor import EXECUTOR
-from app.agent.validator import apply_patch
+from app.agent.validator import apply_patch, changed_fields
 from app.agent.workflow import sync_phase
 from app.config import get_settings
 from app.conversation.manager import SESSION_MANAGER
@@ -366,7 +366,29 @@ async def node_control(payload: TurnPayload) -> TurnPayload:
             state.phase = ConversationPhase.COMPLETION
             payload.route = "file"
             return payload
-        if confirm_intent in {TurnIntent.CORRECT, TurnIntent.DENY}:
+        # A correction usually carries the corrected value ("nahi, 45000 tha").
+        # Always read the utterance before asking what was wrong, so a fact the
+        # caller just gave is never thrown away.
+        extra = await extract_grievance_information(
+            text, state.grievance.dump_public(), state.grievance.call_started_at, last_field=None
+        )
+        unavailable = extra.pop("_unavailable", None)
+        if unavailable:
+            for key in unavailable:
+                state.unavailable_fields.add(str(key))
+        # Only genuinely new values justify re-reading the summary back. Narrative
+        # text and facts already on file do not.
+        useful = {
+            k: v
+            for k, v in changed_fields(state.grievance, extra).items()
+            if k not in {"incident.description", "incident.victim_statement"}
+            and not k.endswith(("_approximate", "utr_unknown", "utr_available"))
+            and v is not False
+        }
+
+        # "Bank ka naam nahi pata" contains a negation but denies a detail, not
+        # the summary — it must not send the caller into the correction loop.
+        if confirm_intent in {TurnIntent.CORRECT, TurnIntent.DENY} and not useful and not unavailable:
             state.awaiting_correction = True
             state.grievance.confirmed = False
             state.awaiting_confirmation = False
@@ -379,17 +401,9 @@ async def node_control(payload: TurnPayload) -> TurnPayload:
             payload.halt = True
             return payload
 
-        if not fast.skip_llm_extract:
-            extra = await extract_grievance_information(
-                text, state.grievance.dump_public(), state.grievance.call_started_at, last_field=None
-            )
-        else:
-            extra = {}
-        useful = {
-            k: v for k, v in extra.items() if k != "incident.description" and v not in (None, "", [], False)
-        }
         if useful and confirm_intent != TurnIntent.AFFIRM:
-            apply_patch(state.grievance, extra, reason="confirmation_update")
+            reason = "caller_correction" if confirm_intent == TurnIntent.CORRECT else "confirmation_update"
+            apply_patch(state.grievance, extra, reason=reason)
             _commit_facts(state, extra)
             reply = spoken_summary(state.grievance)
             state.messages.append({"role": "assistant", "content": reply})
@@ -398,7 +412,15 @@ async def node_control(payload: TurnPayload) -> TurnPayload:
             )
             payload.halt = True
             return payload
-        reply = "Kya ye sahi hai? Haan ya nahi mein bataiye."
+        if unavailable:
+            # They told us they cannot supply a detail — reassure, do not re-ask.
+            reply = (
+                "Koi baat nahi, wo zaroori nahi hai. Baaki jankari sahi hai?"
+                if not state.language.startswith("en")
+                else "That is alright, it is not mandatory. Is the rest correct?"
+            )
+        else:
+            reply = "Kya ye sahi hai? Haan ya nahi mein bataiye."
         state.messages.append({"role": "assistant", "content": reply})
         payload.result = _emit(state, reply, next_field="confirm", debug={**debug, "node": "confirm_repeat"})
         payload.halt = True
@@ -464,6 +486,12 @@ async def node_understand(payload: TurnPayload) -> TurnPayload:
             retry=payload.retry,
         )
         return payload
+
+    unavailable = patch.pop("_unavailable", None)
+    if unavailable:
+        for key in unavailable:
+            state.unavailable_fields.add(str(key))
+        debug["unavailable_fields"] = sorted(state.unavailable_fields)
 
     situation = patch.pop("_situation_summary", None)
     if situation:
@@ -568,7 +596,7 @@ async def node_check(payload: TurnPayload) -> TurnPayload:
 
     if financial_confirm_needed(state.grievance.financial_loss):
         payload.route = "amount_confirm"
-        debug["missing_fields"] = get_missing_required_fields(state.grievance, state.ask_counts)
+        debug["missing_fields"] = get_missing_required_fields(state.grievance, state.ask_counts, state.unavailable_fields)
         return payload
 
     duplicate = last_field is not None and last_field in state.asked_questions
@@ -585,14 +613,14 @@ async def node_check(payload: TurnPayload) -> TurnPayload:
         tr.next_phase = bag["next_phase"]
 
     payload.decision = decision
-    debug["missing_fields"] = get_missing_required_fields(state.grievance, state.ask_counts)
+    debug["missing_fields"] = get_missing_required_fields(state.grievance, state.ask_counts, state.unavailable_fields)
     debug["duplicate_slot"] = duplicate
 
     if decision.action == ConversationAction.CALL_TOOL and decision.tool_name:
         payload.route = "call_tool"
         return payload
     if decision.action == ConversationAction.CONFIRM_INFORMATION or is_grievance_complete(
-        state.grievance, state.ask_counts
+        state.grievance, state.ask_counts, state.unavailable_fields
     ):
         payload.route = "confirm_speak"
         return payload
@@ -687,7 +715,7 @@ async def node_confirm_speak(payload: TurnPayload) -> TurnPayload:
         extracted=patch,
         state_update=updates,
         fraud_type=state.grievance.incident.fraud_category.value,
-        missing_critical=get_missing_required_fields(state.grievance, state.ask_counts),
+        missing_critical=get_missing_required_fields(state.grievance, state.ask_counts, state.unavailable_fields),
         last_questions=state.last_agent_questions[-3:],
         duplicate=duplicate,
         decision=ConversationAction.CONFIRM_INFORMATION.value,
@@ -741,7 +769,7 @@ async def node_plan_speak(payload: TurnPayload) -> TurnPayload:
         extracted=patch,
         state_update=updates,
         fraud_type=state.grievance.incident.fraud_category.value,
-        missing_critical=get_missing_required_fields(state.grievance, state.ask_counts),
+        missing_critical=get_missing_required_fields(state.grievance, state.ask_counts, state.unavailable_fields),
         last_questions=state.last_agent_questions[-3:],
         duplicate=duplicate,
         decision=decision.action.value,

@@ -20,6 +20,37 @@ from app.monitoring.metrics import metrics
 _THINK_RE = re.compile(r"<think>[\s\S]*?</think>", re.I)
 _THINK_UNCLOSED_RE = re.compile(r"<think>[\s\S]*$", re.I)
 
+# Some servers reject chat_template_kwargs; fall back once, then stop trying.
+_THINKING_KWARG_SUPPORTED = True
+
+
+def thinking_extra_body() -> dict[str, Any]:
+    """Turn off Qwen3 reasoning for OpenAI-compatible servers (vLLM, SGLang).
+
+    Measured on qwen3-14b: reasoning costs ~550 output tokens and ~18s per call
+    versus ~190 tokens and ~7s with it off, and the overrun truncates JSON
+    replies into a full retry. Helpline turns need the answer, not the essay.
+    """
+    if not _THINKING_KWARG_SUPPORTED or not get_settings().llm_disable_thinking:
+        return {}
+    return {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def _disable_thinking_kwarg(exc: Exception) -> bool:
+    """Server did not understand chat_template_kwargs — stop sending it."""
+    global _THINKING_KWARG_SUPPORTED
+    text = str(exc).lower()
+    if "chat_template_kwargs" in text or "enable_thinking" in text:
+        _THINKING_KWARG_SUPPORTED = False
+        log_event("LLM", "thinking_kwarg_unsupported", error=str(exc)[:160])
+        return True
+    return False
+
+
+def reset_thinking_support_for_tests() -> None:
+    global _THINKING_KWARG_SUPPORTED
+    _THINKING_KWARG_SUPPORTED = True
+
 
 def strip_model_noise(text: str | None) -> str:
     """Remove Qwen3-style thinking blocks and trim."""
@@ -53,13 +84,25 @@ class OpenAILLMProvider(LLMProvider):
         import time
 
         t0 = time.perf_counter()
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         try:
-            r = await client.chat.completions.create(
-                model=s.resolved_llm_model,
-                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-                temperature=0.2,
-                max_tokens=max_tokens,
-            )
+            try:
+                r = await client.chat.completions.create(
+                    model=s.resolved_llm_model,
+                    messages=messages,
+                    temperature=0.2,
+                    max_tokens=max_tokens,
+                    extra_body=thinking_extra_body() or None,
+                )
+            except Exception as exc:
+                if not _disable_thinking_kwarg(exc):
+                    raise
+                r = await client.chat.completions.create(
+                    model=s.resolved_llm_model,
+                    messages=messages,
+                    temperature=0.2,
+                    max_tokens=max_tokens,
+                )
             text = strip_model_noise(r.choices[0].message.content or "")
             ms = (time.perf_counter() - t0) * 1000
             metrics.observe_llm(ms)
@@ -99,6 +142,8 @@ class OllamaLLMProvider(LLMProvider):
                 {"role": "user", "content": user},
             ],
         }
+        if s.llm_disable_thinking:
+            payload["think"] = False
         try:
             async with httpx.AsyncClient(timeout=s.llm_timeout_seconds) as client:
                 r = await client.post(s.ollama_chat_url, json=payload)
@@ -188,17 +233,17 @@ async def complete_chat(messages: list[dict[str, str]], max_tokens: int = 200) -
     provider = s.llm_provider.lower().strip()
     try:
         if provider == "ollama":
+            body: dict[str, Any] = {
+                "model": s.resolved_llm_model,
+                "stream": False,
+                "keep_alive": s.ollama_keep_alive or "30m",
+                "options": {"temperature": 0.3, "num_predict": max_tokens},
+                "messages": messages,
+            }
+            if s.llm_disable_thinking:
+                body["think"] = False
             async with httpx.AsyncClient(timeout=s.llm_timeout_seconds) as client:
-                r = await client.post(
-                    s.ollama_chat_url,
-                    json={
-                        "model": s.resolved_llm_model,
-                        "stream": False,
-                        "keep_alive": s.ollama_keep_alive or "30m",
-                        "options": {"temperature": 0.3, "num_predict": max_tokens},
-                        "messages": messages,
-                    },
-                )
+                r = await client.post(s.ollama_chat_url, json=body)
                 r.raise_for_status()
                 data = r.json()
             text = strip_model_noise(
@@ -212,12 +257,23 @@ async def complete_chat(messages: list[dict[str, str]], max_tokens: int = 200) -
                 api_key=s.llm_api_key or "not-needed",
                 timeout=s.llm_timeout_seconds,
             )
-            r = await client.chat.completions.create(
-                model=s.resolved_llm_model,
-                messages=messages,
-                temperature=0.3,
-                max_tokens=max_tokens,
-            )
+            try:
+                r = await client.chat.completions.create(
+                    model=s.resolved_llm_model,
+                    messages=messages,
+                    temperature=0.3,
+                    max_tokens=max_tokens,
+                    extra_body=thinking_extra_body() or None,
+                )
+            except Exception as exc:
+                if not _disable_thinking_kwarg(exc):
+                    raise
+                r = await client.chat.completions.create(
+                    model=s.resolved_llm_model,
+                    messages=messages,
+                    temperature=0.3,
+                    max_tokens=max_tokens,
+                )
             text = strip_model_noise(r.choices[0].message.content or "")
         ms = (time.perf_counter() - t0) * 1000
         metrics.observe_llm(ms)
